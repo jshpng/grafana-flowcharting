@@ -1,16 +1,18 @@
 // setup-jest.js
+// import fetchMock from 'jest-fetch-mock';
+// fetchMock.enableMocks();
 
-import lodash from 'lodash';
+const lodash = require('lodash');
 global._ = lodash;
 
-import $ from 'jquery';
-global.$ = $;
-
-// import * as moment from 'moment';
-// global.moment = moment;
+global.$ = require('jquery');
 
 import angular from 'angular';
 global.angular = angular;
 
-// import GFP from '../src/plugin';
-// global.GFP = GFP;
+import grafana from '../src/grafana_func';
+global.grafana = grafana;
+
+jest.mock('grafana/app/core/utils/kbn');
+jest.mock('grafana/app/core/time_series2');
+jest.mock('grafana/app/plugins/sdk');

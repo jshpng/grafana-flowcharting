@@ -2,15 +2,16 @@
 
 exports[`States GFState should be new 1`] = `
 GFState {
+  "ackKey": Set {},
   "changedKey": Map {},
+  "defaultValue": Map {},
   "keys": Array [],
   "matchLevel": Map {},
   "matchValue": Map {},
   "matchedKey": Map {},
-  "mxcell": Object {
+  "xcell": Object {
     "id": "1234",
   },
-  "originalValue": Map {},
   "xgraph": undefined,
 }
 `;

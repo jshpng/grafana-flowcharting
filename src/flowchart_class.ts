@@ -1,11 +1,25 @@
-import XGraph from 'graph_class';
-import { StateHandler } from 'statesHandler';
-import { State } from 'state_class';
-import { Rule } from 'rule_class';
+import { XGraph } from 'graph_class';
+import { StateHandler } from 'states_handler';
+// import { FlowchartHandler } from 'flowchart_handler';
+import { $GF, GFLog } from 'globals_class';
+import { GFEvents } from 'flowcharting_base';
+import { GFDrawio } from 'drawio_base';
 
-import { FlowchartHandler } from 'flowchartHandler';
-import { Metric } from 'metric_class';
-import { $GF } from 'globals_class';
+// Debug
+const DEBUG = false;
+const _log = (...args: any) => {
+  DEBUG && console.log(...args);
+};
+
+// Define signals
+const flowchartSignalsArray = [
+  'flowchart_initialized',
+  'flowchart_updated',
+  'flowchart_changed',
+  'flowchart_freed',
+  'graph_changed',
+] as const;
+type FlowchartSignals = typeof flowchartSignalsArray[number];
 
 /**
  * Flowchart handler
@@ -15,116 +29,308 @@ import { $GF } from 'globals_class';
  */
 export class Flowchart {
   data: gf.TFlowchartData;
-  container: HTMLDivElement;
-  xgraph: XGraph | undefined = undefined;
-  stateHandler: StateHandler | undefined;
-  // ctrl: any;
-  templateSrv: any;
-  states: Map<string, State> | undefined;
+  private container: HTMLDivElement;
+  private xgraph: XGraph | undefined;
+  private stateHandler: StateHandler | undefined;
+  private readonly $gf: $GF;
+  uid: string;
+  visible = false;
+  reduce = true;
+  events: GFEvents<FlowchartSignals> = GFEvents.create(flowchartSignalsArray);
 
-  constructor(name: string, container: HTMLDivElement, ctrl: any, data: gf.TFlowchartData) {
-    this.data = data;
+  constructor($gf: $GF, name: string, container: HTMLDivElement, newData: gf.TFlowchartData, oldData?: any) {
+    this.$gf = $gf;
+    this.uid = $GF.genUid(this.constructor.name);
+    this.data = newData;
     this.data.name = name;
     this.container = container;
-    this.templateSrv = ctrl.templateSrv;
-  }
-
-  /**
-   * Import data object in current flowchart
-   *
-   * @param {Object} obj
-   * @memberof Flowchart
-   */
-  import(obj: any): this {
-    $GF.log.info(`flowchart[${this.data.name}].import()`);
-    if (!!obj.download || this.data.download === false) {
-      this.data.download = obj.download;
-    }
-    // 0.3.0
-    if (!!obj.source) {
-      this.data.type = obj.source.type;
-      this.data.xml = obj.source.xml.value;
-      this.data.url = obj.source.url.value;
-    }
-    // 0.3.0
-    if (!!obj.options) {
-      this.data.zoom = obj.options.zoom;
-      this.data.center = obj.options.center;
-      this.data.scale = obj.options.scale;
-      this.data.lock = obj.options.lock;
-      this.data.allowDrawio = false;
-      this.data.tooltip = obj.options.tooltip;
-      this.data.grid = obj.options.grid;
-      this.data.bgColor = obj.options.bgColor;
-    }
-    if (!!obj.type) {
-      this.data.type = obj.type;
-    }
-    if (!!obj.xml) {
-      this.data.xml = obj.xml;
-    }
-
-    // 0.9.0
-    if (!!obj.csv) {
-      this.data.csv = obj.csv;
-    }
-    if (!!obj.url) {
-      this.data.url = obj.url;
-    }
-    if (!!obj.zoom) {
-      this.data.zoom = obj.zoom;
-    }
-    if (!!obj.center || obj.center === false) {
-      this.data.center = obj.center;
-    }
-    if (!!obj.scale || obj.scale === false) {
-      this.data.scale = obj.scale;
-    }
-
-    if (!!obj.lock || obj.lock === false) {
-      this.data.lock = obj.lock;
-    }
-    if (!!obj.allowDrawio || obj.allowDrawio === false) {
-      this.data.allowDrawio = obj.allowDrawio;
-    }
-    if (!!obj.enableAnim || obj.enableAnim === false) {
-      this.data.enableAnim = obj.enableAnim;
-    }
-    if (!!obj.tooltip) {
-      this.data.tooltip = obj.tooltip;
-    }
-    if (!!obj.grid || obj.grid === false) {
-      this.data.grid = obj.grid;
-    }
-    if (!!obj.bgColor) {
-      this.data.bgColor = obj.bgColor;
-    }
-    if (!!obj.editorUrl) {
-      this.data.editorUrl = obj.editorUrl;
-    }
-    if (!!obj.editorTheme) {
-      this.data.editorTheme = obj.editorTheme;
+    if (oldData) {
+      this._convert(oldData);
     }
     this.init();
+  }
+
+  //############################################################################
+  //### INIT/UPDATE/CHANGE/FREE
+  //############################################################################
+
+  init() {
+    const funcName = 'init';
+    GFLog.debug(`${this.constructor.name}.${funcName}() : ${this.uid}`);
+    this.init_xgraph();
+    this.init_stateHandler();
+    this.$gf.events.connect('debug_asked', this, this._on_global_debug_asked.bind(this));
+    this.events.emit('flowchart_initialized', this);
+  }
+
+  update() {
+    const funcName = 'refresh';
+    GFLog.debug(`${this.constructor.name}.${funcName}() : ${this.uid}`);
+    this.update_graph();
+    this.events.emit('flowchart_updated', this);
+  }
+
+  change() {
+    this.change_xgraph();
+    this.events.emit('flowchart_changed', this);
+  }
+
+  async free() {
+    this?.xgraph?.events.disconnect('graph_changed', this);
+    this.$gf.events.disconnect('debug_asked', this);
+    this.xgraph?.free();
+    this.stateHandler?.free();
+    await this.events.emit('flowchart_freed', this);
+    this.events.clear();
+    this.clear();
+  }
+
+  clear(): this {
+    this.xgraph?.clear();
+    this.stateHandler?.clear();
     return this;
   }
 
-  /**
-   * Reset/empty/destroy flowchart
-   *
-   * @returns {this}
-   * @memberof Flowchart
-   */
-  clear(): this {
-    if (this.xgraph) {
-      this.xgraph.destroyGraph();
-      this.xgraph = undefined;
-      this.container.remove();
+  //############################################################################
+  //### ACCESSORS
+  //############################################################################
+  // NAME
+  set name(value: string) {
+    if (!value || value.length === 0 || value === this.data.name) {
+      return;
     }
-    if (this.stateHandler) {
-      this.stateHandler.clear();
-      this.stateHandler = undefined;
+    const exist = this.$gf.flowchartHandler?.getFlowchart(value);
+    if (exist) {
+      this.$gf.notify(`Flowchart with name ${value} already exit`, 'error');
+    } else {
+      this.data.name = value;
     }
+  }
+  get name() {
+    return this.data.name;
+  }
+
+  // TYPE
+  set type(value: gf.TSourceTypeKeys) {
+    if (this.data.type !== value) {
+      this.data.type = value;
+      this.change();
+    }
+  }
+  get type() {
+    return this.data.type;
+  }
+
+  // SOURCE
+  set source(value: string) {
+    if (this.type === 'xml') {
+      if (this.data.xml === value) {
+        return;
+      }
+      value = GFDrawio.isEncoded(value) ? GFDrawio.decode(value) : value;
+      if (GFDrawio.isValidXml(value) === false) {
+        this.$gf.notify('Invalid XML format', 'error');
+        return;
+      }
+      this.data.xml = value;
+    }
+    if (this.type === 'csv') {
+      if (this.data.csv === value) {
+        return;
+      }
+      this.data.csv = value;
+    }
+    this.change();
+  }
+  get source() {
+    return this.data.type === 'csv' ? this.data.csv : this.data.xml;
+  }
+
+  // DOWNLOAD
+  set download(value: boolean) {
+    if (value === this.data.download) {
+      return;
+    }
+    this.data.download = value;
+    this.change();
+  }
+  get download() {
+    return this.data.download;
+  }
+
+  // URL
+  set url(value: string) {
+    if (value === this.data.url) {
+      return;
+    }
+    //TODO : Check url
+    this.data.url = value;
+    this.change();
+  }
+  get url() {
+    return this.data.url;
+  }
+
+  //BACKGROUND
+  set background(value: string) {
+    if (value !== this.data.bgColor) {
+      this.data.bgColor = value ?? '';
+      this._colorBackgroundContainer(value);
+    }
+  }
+  get background() {
+    return this.data.bgColor ?? '';
+  }
+
+  //SCALE
+  set scale(value: boolean) {
+    if (value === this.data.scale || !this.xgraph) {
+      return;
+    }
+    this.data.scale = value;
+    this.scaleGraph(value);
+  }
+  get scale() {
+    return this.data.scale;
+  }
+
+  //CENTER
+  set center(value: boolean) {
+    if (value === this.data.center || !this.xgraph) {
+      return;
+    }
+    this.data.center = value;
+    this.centerGraph(value);
+  }
+  get center() {
+    return this.data.center;
+  }
+
+  //TOOLTIP
+  set tooltip(value: boolean) {
+    if (value === this.data.tooltip || !this.xgraph) {
+      return;
+    }
+    this.data.tooltip = value;
+    this.enableTooltip(value);
+  }
+  get tooltip() {
+    return this.data.tooltip;
+  }
+
+  //GRID
+  set grid(value: boolean) {
+    if (value === this.data.grid || !this.xgraph) {
+      return;
+    }
+    this.data.grid = value;
+    this.enableGrid(value);
+  }
+  get grid() {
+    return this.data.grid;
+  }
+
+  //LOCK
+  set lock(value: boolean) {
+    if (value === this.data.lock || !this.xgraph) {
+      return;
+    }
+    this.data.lock = value;
+    this.enableLock(value);
+  }
+  get lock() {
+    return this.data.lock;
+  }
+
+  //ANIMATION
+  set animation(value: boolean) {
+    if (value === this.data.enableAnim || !this.xgraph) {
+      return;
+    }
+    this.data.enableAnim = value;
+    this.enableAnimation(value);
+  }
+  get animation() {
+    return this.data.enableAnim;
+  }
+
+  //zoom
+  set zoom(value: string) {
+    if (value === this.data.zoom || !this.xgraph) {
+      return;
+    }
+    this.data.zoom = value;
+    this.zoomGraph(value);
+  }
+  get zoom() {
+    return this.data.zoom;
+  }
+
+  //############################################################################
+  //### LOGIC
+  //############################################################################
+  private _convert(oldData: any): this {
+    GFLog.info(`flowchart[${this.data.name}].import()`);
+    if (!!oldData.download || this.data.download === false) {
+      this.data.download = oldData.download;
+    }
+    // 0.3.0
+    if (!!oldData.source) {
+      this.data.type = oldData.source.type;
+      this.data.xml = oldData.source.xml.value;
+      this.data.url = oldData.source.url.value;
+    }
+    // 0.3.0
+    if (!!oldData.options) {
+      this.data.zoom = oldData.options.zoom;
+      this.data.center = oldData.options.center;
+      this.data.scale = oldData.options.scale;
+      this.data.lock = oldData.options.lock;
+      this.data.tooltip = oldData.options.tooltip;
+      this.data.grid = oldData.options.grid;
+      this.data.bgColor = oldData.options.bgColor;
+    }
+    if (!!oldData.type) {
+      this.data.type = oldData.type;
+    }
+    if (!!oldData.xml) {
+      this.data.xml = oldData.xml;
+    }
+
+    // 0.9.0
+    if (!!oldData.csv) {
+      this.data.csv = oldData.csv;
+    }
+    if (!!oldData.url) {
+      this.data.url = oldData.url;
+    }
+    if (!!oldData.zoom) {
+      this.data.zoom = oldData.zoom;
+    }
+    if (!!oldData.center || oldData.center === false) {
+      this.data.center = oldData.center;
+    }
+    if (!!oldData.scale || oldData.scale === false) {
+      this.data.scale = oldData.scale;
+    }
+
+    if (!!oldData.lock || oldData.lock === false) {
+      this.data.lock = oldData.lock;
+    }
+
+    if (!!oldData.enableAnim || oldData.enableAnim === false) {
+      this.data.enableAnim = oldData.enableAnim;
+    }
+    if (!!oldData.tooltip) {
+      this.data.tooltip = oldData.tooltip;
+    }
+    if (!!oldData.grid || oldData.grid === false) {
+      this.data.grid = oldData.grid;
+    }
+    if (!!oldData.bgColor) {
+      this.data.bgColor = oldData.bgColor;
+    }
+    // this.setBackgroundColor(this.data.bgColor);
     return this;
   }
 
@@ -137,9 +343,9 @@ export class Flowchart {
    */
   static getDefaultData(): gf.TFlowchartData {
     return {
-      name: 'name',
-      xml: FlowchartHandler.getDefaultDioGraph(),
-      csv: FlowchartHandler.getDefaultCsvGraph(),
+      name: 'Main',
+      xml: '',
+      csv: '',
       download: false,
       type: 'xml',
       url: 'http://<YourUrl>/<Your XML/drawio file/api>',
@@ -147,13 +353,10 @@ export class Flowchart {
       center: true,
       scale: true,
       lock: true,
-      allowDrawio: false,
       enableAnim: true,
       tooltip: true,
       grid: false,
       bgColor: null,
-      editorUrl: 'https://www.draw.io',
-      editorTheme: 'dark',
     };
   }
 
@@ -167,30 +370,13 @@ export class Flowchart {
     return this.data;
   }
 
-  /**
-   * Update states of flowchart/graph
-   *
-   * @param {*} rules
-   * @returns {this}
-   * @memberof Flowchart
-   */
-  updateStates(rules: Rule[]): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'updateStates()');
-    rules.forEach(rule => {
-      if (this.stateHandler !== undefined) {
-        rule.states = this.stateHandler.getStatesForRule(rule);
-        if (rule.states) {
-          rule.states.forEach((state: any) => {
-            state.unsetState();
-          });
-        } else {
-          $GF.log.warn('States not defined for this rule');
-        }
-      } else {
-        $GF.log.error('updateStates => this.stateHandler undefined');
-      }
-    });
-    trc.after();
+  init_stateHandler(): this {
+    if (this.stateHandler) {
+      this.stateHandler.free();
+    }
+    if (this.xgraph) {
+      this.stateHandler = new StateHandler(this.$gf, this.xgraph);
+    }
     return this;
   }
 
@@ -200,48 +386,34 @@ export class Flowchart {
    * @return {this}
    * @memberof Flowchart
    */
-  init(): this {
+  async init_xgraph() {
+    const $GF = this.$gf;
     try {
-      const content = this.getContent();
-      if (this.xgraph === undefined) {
-        this.xgraph = new XGraph(this.container, this.data.type, content);
-      }
-      if (content !== undefined && content !== null) {
-        // if (this.data.download) {
-        //   this.xgraph.setXmlGraph(this.getContent());
-        // }
-        if (this.data.allowDrawio) {
-          this.xgraph.allowDrawio(true);
-        } else {
-          this.xgraph.allowDrawio(false);
+      return this.resolveSource().then((content) => {
+        if (this.xgraph !== undefined) {
+          this.xgraph.free();
         }
-        if (this.data.enableAnim) {
-          this.xgraph.enableAnim(true);
-        } else {
-          this.xgraph.enableAnim(false);
-        }
-        this.setOptions();
-        this.xgraph.drawGraph();
-        if (this.data.tooltip) {
-          this.xgraph.tooltipGraph(true);
-        }
-        if (this.data.scale) {
-          this.xgraph.scaleGraph(true);
-        } else {
-          this.xgraph.zoomGraph(this.data.zoom);
-        }
-        if (this.data.center) {
-          this.xgraph.centerGraph(true);
-        }
-        if (this.data.lock) {
-          this.xgraph.lockGraph(true);
-        }
-        this.stateHandler = new StateHandler(this.xgraph);
-      } else {
-        $GF.log.error('Source content empty Graph not defined');
-      }
+        this.xgraph = new XGraph(this.$gf, this.container, this.data.type, content);
+        this.xgraph.events.connect('graph_changed', this, this._on_flowchart_graph_changed.bind(this));
+        this.update_graph();
+        this.events.emit('graph_changed', this.xgraph);
+      });
     } catch (error) {
-      $GF.log.error('Unable to initialize graph', error);
+      $GF.notify('Unable to initialize graph', 'error');
+      GFLog.error('Unable to initialize graph', error);
+    }
+    return;
+  }
+
+  change_xgraph(): this {
+    const $GF = this.$gf;
+    try {
+      // const content = this.getResolvedSource();
+      this.init_xgraph();
+      $GF.clearNotify();
+    } catch (error) {
+      $GF.notify('Unable to initialize graph', 'error');
+      GFLog.error('Unable to initialize graph', error);
     }
     return this;
   }
@@ -267,79 +439,21 @@ export class Flowchart {
   }
 
   /**
-   * Init states with rules and metrics
-   *
-   * @param {Rule[]} rules
-   * @param {Metric[]} metrics
-   * @memberof Flowchart
-   */
-  setStates(rules: Rule[], metrics: Metric[]): this {
-    $GF.log.info(`flowchart[${this.data.name}].setStates()`);
-    if (rules === undefined) {
-      $GF.log.warn("Rules shoudn't be null");
-    }
-    if (metrics === undefined) {
-      $GF.log.warn("Metrics shoudn't be null");
-    }
-    if (this.stateHandler) {
-      this.stateHandler.setStates(rules, metrics);
-    }
-    return this;
-  }
-
-  /**
    * Init options of graph
    *
    * @memberof Flowchart
    */
-  setOptions(): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'setOptions()');
-    this.setScale(this.data.scale);
-    this.setCenter(this.data.center);
-    this.setGrid(this.data.grid);
-    this.setTooltip(this.data.tooltip);
-    this.setLock(this.data.lock);
-    this.setZoom(this.data.zoom);
-    this.setBgColor(this.data.bgColor);
-    trc.after();
+  update_graph(): this {
+    this.scaleGraph();
+    this.centerGraph();
+    this.enableGrid();
+    this.enableTooltip();
+    this.enableLock();
+    this.zoomGraph();
+    this.enableAnimation();
+    this._colorBackgroundContainer(this.data.bgColor);
+    this.xgraph?.update();
     return this;
-  }
-
-  /**
-   * Apply new states (colors,text ...)
-   *
-   * @memberof Flowchart
-   */
-  applyStates(): this {
-    $GF.log.info(`flowchart[${this.data.name}].applyStates()`);
-    if (this.stateHandler) {
-      this.stateHandler.applyStates();
-    }
-    return this;
-  }
-
-  /**
-   * Apply options
-   *
-   * @memberof Flowchart
-   */
-  applyOptions() {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'applyOptions()');
-    if (this.xgraph) {
-      this.xgraph.applyGraph();
-    }
-    trc.after();
-  }
-
-  /**
-   * Refresh graph
-   *
-   * @memberof Flowchart
-   */
-  refresh() {
-    if (this.xgraph) {
-      this.xgraph.refresh();
-    }
   }
 
   /**
@@ -348,30 +462,44 @@ export class Flowchart {
    * @param {*} xmlGraph
    * @memberof Flowchart
    */
-  redraw(content?: string) {
-    if (content !== undefined) {
-      this.setContent(content);
-    }
-    if (this.xgraph !== undefined) {
-      this.xgraph.setContent(this.getContent());
-    }
-    this.applyOptions();
-  }
+  // setContent(content?: string) {
+  //   if (content !== undefined) {
+  //     this.setGraphContent(content);
+  //   }
+  //   if (this.xgraph !== undefined) {
+  //     this.xgraph?.setContent(this.getContent());
+  //   }
+  //   // this.applyOptions();
+  // }
 
   /**
    * Reload source of graph
    *
    * @memberof Flowchart
    */
-  reload() {
-    if (this.xgraph !== undefined && this.xgraph !== null) {
-      this.xgraph.destroyGraph();
-      this.xgraph = undefined;
-      this.init();
-    } else {
-      this.init();
-    }
-  }
+  // reload() {
+  //   if (this.xgraph !== undefined && this.xgraph !== null) {
+  //     // this.xgraph.destroyGraph();
+  //     this.xgraph = undefined;
+  //     this.init();
+  //   } else {
+  //     this.init();
+  //   }
+  // }
+
+  /**
+   * Set the name
+   *
+   * @param {string} name
+   * @memberof Flowchart
+   */
+  // setName(name: string) {
+  //   this.data.name = name;
+  // }
+
+  // getName(): string {
+  //   return this.data.name;
+  // }
 
   /**
    * Set paramater lock
@@ -380,10 +508,9 @@ export class Flowchart {
    * @returns {this}
    * @memberof Flowchart
    */
-  setLock(bool: boolean): this {
-    this.data.lock = bool;
+  enableLock(bool: boolean = this.lock): this {
     if (this.xgraph) {
-      this.xgraph.lock = bool;
+      this.xgraph.enableLock(bool);
     }
     return this;
   }
@@ -395,47 +522,39 @@ export class Flowchart {
    * @returns {this}
    * @memberof Flowchart
    */
-  applyLock(bool: boolean): this {
-    if (bool !== undefined) {
-      this.data.lock = bool;
-    }
+  // applyLock(bool: boolean): this {
+  //   if (bool !== undefined) {
+  //     this.data.lock = bool;
+  //   }
+  //   if (this.xgraph) {
+  //     this.xgraph.enableLock(this.data.lock);
+  //   }
+  //   return this;
+  // }
+
+  enableAnimation(bool: boolean = this.animation): this {
     if (this.xgraph) {
-      this.xgraph.lockGraph(this.data.lock);
+      this.xgraph.enableAnimation(bool);
     }
     return this;
   }
 
-  /**
-   * Set enable tooltip
-   *
-   * @param {boolean} bool
-   * @returns {this}
-   * @memberof Flowchart
-   */
-  setTooltip(bool: boolean): this {
-    this.data.tooltip = bool;
+  enableTooltip(bool: boolean = this.tooltip): this {
     if (this.xgraph) {
-      this.xgraph.tooltip = bool;
+      this.xgraph.enableTooltip(bool);
     }
     return this;
   }
 
-  /**
-   * Enable tooltip
-   *
-   * @param {boolean} bool
-   * @returns {this}
-   * @memberof Flowchart
-   */
-  applyTooltip(bool: boolean): this {
-    if (bool !== undefined) {
-      this.data.tooltip = bool;
-    }
-    if (this.xgraph) {
-      this.xgraph.tooltipGraph(this.data.tooltip);
-    }
-    return this;
-  }
+  // applyTooltip(bool: boolean): this {
+  //   if (bool !== undefined) {
+  //     this.data.tooltip = bool;
+  //   }
+  //   if (this.xgraph) {
+  //     this.xgraph.enableTooltip(this.data.tooltip);
+  //   }
+  //   return this;
+  // }
 
   /**
    * Set scale parameter
@@ -444,42 +563,16 @@ export class Flowchart {
    * @returns {this}
    * @memberof Flowchart
    */
-  setScale(bool: boolean): this {
-    this.data.scale = bool;
-    if (this.xgraph) {
-      this.xgraph.scale = bool;
-    }
+  scaleGraph(bool: boolean = this.scale): this {
+    this.xgraph?.scaleDisplay(bool);
     return this;
   }
 
-  /**
-   * Set BgColor
-   *
-   * @param {(string | null)} bgColor
-   * @returns {this}
-   * @memberof Flowchart
-   */
-  setBgColor(bgColor: string | null): this {
-    this.data.bgColor = bgColor;
-    if (this.xgraph) {
-      this.xgraph.bgColor = bgColor;
-    }
-    return this;
-  }
-
-  /**
-   * Apply Background color
-   *
-   * @param {string} bgColor
-   * @returns {this}
-   * @memberof Flowchart
-   */
-  ApplyBgColor(bgColor: string): this {
-    this.data.bgColor = bgColor;
-    if (bgColor) {
-      if (this.xgraph) {
-        this.xgraph.bgGraph(bgColor);
-      }
+  private _colorBackgroundContainer(color: string | null = this.background): this {
+    if (color) {
+      this.container.style.backgroundColor = color;
+    } else {
+      this.container.style.backgroundColor = '';
     }
     return this;
   }
@@ -491,15 +584,15 @@ export class Flowchart {
    * @returns {this}
    * @memberof Flowchart
    */
-  applyScale(bool: boolean): this {
-    if (bool !== undefined) {
-      this.data.scale = bool;
-    }
-    if (this.xgraph) {
-      this.xgraph.scaleGraph(this.data.scale);
-    }
-    return this;
-  }
+  // applyScale(bool: boolean): this {
+  //   if (bool !== undefined) {
+  //     this.data.scale = bool;
+  //   }
+  //   if (this.xgraph) {
+  //     this.xgraph.scaleDisplay(this.data.scale);
+  //   }
+  //   return this;
+  // }
 
   /**
    * set center parameter
@@ -508,13 +601,13 @@ export class Flowchart {
    * @returns
    * @memberof Flowchart
    */
-  setCenter(bool: boolean) {
-    this.data.center = bool;
-    if (this.xgraph) {
-      this.xgraph.center = bool;
-    }
-    return this;
-  }
+  // centerGraph(bool: boolean) {
+  //   this.data.center = bool;
+  //   if (this.xgraph) {
+  //     this.xgraph.centerDisplay(bool);
+  //   }
+  //   return this;
+  // }
 
   /**
    * Get names array of names according id or value
@@ -523,11 +616,16 @@ export class Flowchart {
    * @returns {string[]}
    * @memberof Flowchart
    */
-  getNamesByProp(prop: gf.TPropertieKey): string[] {
+  getNamesByOptions(options: gf.TRuleMapOptions, type: 'key' | 'value' = 'key'): string[] {
+    let values: any = [];
     if (this.xgraph) {
-      return this.xgraph.getOrignalCells(prop);
+      if (type === 'key') {
+        values = this.xgraph.getDefaultValues(options);
+      } else {
+        values = this.xgraph.getDefaultValuesWithKey(options, options.metadata);
+      }
     }
-    return [];
+    return values;
   }
 
   /**
@@ -537,12 +635,12 @@ export class Flowchart {
    * @returns {string}
    * @memberof Flowchart
    */
-  getXml(replaceVarBool: boolean = true): string {
-    if (!replaceVarBool) {
-      return this.data.xml;
-    }
-    return this.templateSrv.replaceWithText(this.data.xml);
-  }
+  // getXml(replaceVarBool = true): string {
+  //   if (!replaceVarBool) {
+  //     return this.data.xml;
+  //   }
+  //   return this.$gf.resolveVars(this.data.xml);
+  // }
 
   /**
    * get CSV def with var replaced
@@ -551,12 +649,12 @@ export class Flowchart {
    * @returns {string}
    * @memberof Flowchart
    */
-  getCsv(replaceVarBool: boolean = true): string {
-    if (!replaceVarBool) {
-      return this.data.csv;
-    }
-    return this.templateSrv.replaceWithText(this.data.csv);
-  }
+  // getCsv(replaceVarBool = true): string {
+  //   if (!replaceVarBool) {
+  //     return this.data.csv;
+  //   }
+  //   return this.$gf.resolveVars(this.data.csv);
+  // }
 
   /**
    * Get data source according type
@@ -565,28 +663,21 @@ export class Flowchart {
    * @returns
    * @memberof Flowchart
    */
-  getSource(replaceVarBool: boolean = true) {
-    if (this.data.type === 'xml') {
-      return this.getXml(replaceVarBool);
-    }
-    if (this.data.type === 'csv') {
-      return this.getCsv(replaceVarBool);
-    }
-    return '';
-  }
+  // getSource(replaceVarBool = true) {
+  //   if (this.data.type === 'xml') {
+  //     return this.getXml(replaceVarBool);
+  //   }
+  //   if (this.data.type === 'csv') {
+  //     return this.getCsv(replaceVarBool);
+  //   }
+  //   return '';
+  // }
 
-  /**
-   * Get Url editor
-   *
-   * @returns {string}
-   * @memberof Flowchart
-   */
-  getUrlEditor(): string {
-    return this.data.editorUrl;
-  }
-
-  getThemeEditor(): string {
-    return this.data.editorTheme;
+  enableDioREssources(bool: boolean): this {
+    if (this.xgraph) {
+      this.xgraph.enableDioRessources(bool);
+    }
+    return this;
   }
 
   /**
@@ -596,39 +687,35 @@ export class Flowchart {
    * @returns
    * @memberof Flowchart
    */
-  getContent(replaceVarBool: boolean = true): string {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'getContent()');
-    let content: string | null = '';
-    if (this.data.download) {
-      const url = this.templateSrv.replaceWithText(this.data.url);
-      content = this.loadContent(url);
+  async resolveSource(replaceVarBool = true): Promise<string> {
+    const $GF = this.$gf;
+    let content = '';
+    if (this.download) {
+      const url = $GF.resolveVars(this.data.url);
+      $GF.notify(`Loading content definition for ${this.data.name}`, 'info');
+      content = await GFDrawio.loadFile(url);
+      $GF.clearNotify();
       if (content !== null) {
         if (replaceVarBool) {
-          content = this.templateSrv.replaceWithText(content);
+          content = $GF.resolveVars(content);
         }
       }
     } else {
-      content = this.getSource(replaceVarBool);
+      if (!this.source || this.source.length === 0) {
+        content = await GFDrawio.getTemplate(this.type);
+        if (this.type === 'xml') {
+          this.data.xml = content;
+        }
+        if (this.type === 'csv') {
+          this.data.csv = content;
+        }
+      }
+      if (GFDrawio.isEncoded(content)) {
+        content = GFDrawio.decode(content);
+      }
+      content = $GF.resolveVars(this.source);
     }
-    trc.after();
-    return content === null ? '' : content;
-  }
-
-  /**
-   * Set the data source
-   *
-   * @param {string} content
-   * @returns {this}
-   * @memberof Flowchart
-   */
-  setContent(content: string): this {
-    if (this.data.type === 'xml') {
-      this.data.xml = content;
-    }
-    if (this.data.type === 'csv') {
-      this.data.csv = content;
-    }
-    return this;
+    return content;
   }
 
   /**
@@ -638,16 +725,10 @@ export class Flowchart {
    * @returns
    * @memberof Flowchart
    */
-  loadContent(url: string): string | null {
-    return $GF.utils.$loadFile(url);
-  }
-
-  renameId(oldId: string, newId: string): this {
-    if (this.xgraph) {
-      this.xgraph.renameId(oldId, newId);
-    }
-    return this;
-  }
+  //TODO : Transform to fetch
+  // loadContent(url: string): string | null {
+  //   return $GF.utils.$loadFile(url);
+  // }
 
   /**
    * Apply xml to graph
@@ -655,67 +736,30 @@ export class Flowchart {
    * @returns {this}
    * @memberof Flowchart
    */
-  applyModel(): this {
+  // applyModel(): this {
+  //   if (this.xgraph) {
+  //     this.data.xml = this.xgraph.getXmlModel();
+  //   }
+  //   this.setContent();
+  //   return this;
+  // }
+
+  centerGraph(bool: boolean = this.center): this {
+    this.xgraph?.centerDisplay(bool);
+    return this;
+  }
+
+  zoomGraph(percent: string = this.zoom): this {
     if (this.xgraph) {
-      this.data.xml = this.xgraph.getXmlModel();
+      this.xgraph.zoomDisplay(this.data.zoom);
     }
-    this.redraw();
     return this;
   }
 
-  center(bool: boolean): this {
-    if (bool !== undefined) {
-      this.data.center = bool;
-    }
+  enableGrid(bool: boolean = this.grid): this {
     if (this.xgraph) {
-      this.xgraph.centerGraph(this.data.center);
+      this.xgraph.gridDisplay(this.data.grid);
     }
-    return this;
-  }
-
-  setZoom(percent: string): this {
-    this.data.zoom = percent;
-    if (this.xgraph) {
-      this.xgraph.zoomPercent = percent;
-    }
-    return this;
-  }
-
-  zoom(percent: string): this {
-    if (percent !== undefined) {
-      this.data.zoom = percent;
-    }
-    if (this.xgraph) {
-      this.xgraph.zoomGraph(this.data.zoom);
-    }
-    return this;
-  }
-
-  setGrid(bool: boolean): this {
-    this.data.grid = bool;
-    if (this.xgraph) {
-      this.xgraph.grid = bool;
-    }
-    return this;
-  }
-
-  grid(bool: boolean): this {
-    if (bool !== undefined) {
-      this.data.grid = bool;
-    }
-    if (this.xgraph) {
-      this.xgraph.gridGraph(this.data.grid);
-    }
-    return this;
-  }
-
-  setXml(xml: string): this {
-    this.data.xml = xml;
-    return this;
-  }
-
-  setCsv(csv: string): this {
-    this.data.csv = csv;
     return this;
   }
 
@@ -728,16 +772,15 @@ export class Flowchart {
   }
 
   decode() {
-    if ($GF.utils.isencoded(this.data.xml)) {
-      this.data.xml = $GF.utils.decode(this.data.xml, true, true, true);
-      // this.data.xml = XGraph.decompress(this.data.xml);
+    if (GFDrawio.isEncoded(this.data.xml)) {
+      this.data.xml = GFDrawio.decode(this.data.xml);
     }
   }
 
   encode() {
-    if (!$GF.utils.isencoded(this.data.xml)) {
-      this.data.xml = $GF.utils.encode(this.data.xml, true, true, true);
-      // this.data.xml = XGraph.compress(this.data.xml);
+    if (!GFDrawio.isEncoded(this.data.xml)) {
+      const xml = GFDrawio.encode(this.data.xml);
+      this.data.xml = xml ? xml : this.data.xml;
     }
   }
 
@@ -745,18 +788,51 @@ export class Flowchart {
     return this.container;
   }
 
-  setMap(onMappingObj: gf.TIOnMappingObj) {
-    const container = this.getContainer();
-    if (this.xgraph) {
-      this.xgraph.setMap(onMappingObj);
+  // setMap() {
+  //   if (this.xgraph) {
+  //     this.xgraph.setMap();
+  //   }
+  // }
+
+  // unsetMap() {
+  //   if (this.xgraph) {
+  //     this.xgraph.unsetMap();
+  //   }
+  // }
+
+  toFront(forceRefresh = false): this {
+    this.visible = true;
+    this.container.className = 'gf-flowchartShow';
+    if (forceRefresh) {
+      this.update_graph();
     }
-    container.scrollIntoView();
-    container.focus();
+    return this;
   }
 
-  unsetMap() {
+  toBack(): this {
+    this.visible = false;
+    this.container.className = 'gf-flowchartHide';
+    return this;
+  }
+
+  isVisible(): boolean {
+    return this.visible;
+  }
+
+  //###########################################################################
+  //### EVENTS
+  //###########################################################################
+  private _on_flowchart_graph_changed() {
+    _log('📬', this.constructor.name, '_on_flowchart_graph_changed');
     if (this.xgraph) {
-      this.xgraph.unsetMap();
+      this.init_stateHandler();
+      // this.stateHandler?.setXGraph(this.xgraph);
+      // this.stateHandler?.init();
     }
+  }
+
+  private _on_global_debug_asked() {
+    _log('📬', this.constructor.name, '_on_global_debug_asked');
+    _log('🗃️', this.constructor.name, this);
   }
 }

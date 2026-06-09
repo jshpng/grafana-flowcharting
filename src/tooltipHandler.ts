@@ -1,7 +1,8 @@
 import Chartist from 'chartist';
 // import ctAreaGradient from 'chartist-plugin-gradient';
 import { Metric } from './metric_class';
-import { $GF } from 'globals_class';
+import { $GF, GFLog } from 'globals_class';
+import { XCell } from 'cell_class';
 
 /**
  *
@@ -11,13 +12,14 @@ import { $GF } from 'globals_class';
  */
 export class TooltipHandler {
   timeFormat = 'YYYY-MM-DD HH:mm:ss';
-  mxcell: mxCell;
   checked = false;
   metrics: Set<MetricTooltip>;
+  metadata: MetadataTooltip | null = null;
   lastChange: string | undefined;
   div: HTMLHeadingElement | null = null;
-  constructor(mxcell: any) {
-    this.mxcell = mxcell;
+  // constructor(mxcell: any) {
+  constructor() {
+    // this.mxcell = mxcell;
     this.checked = false;
     this.metrics = new Set();
   }
@@ -44,47 +46,23 @@ export class TooltipHandler {
     return metric;
   }
 
+  addMetadata(): MetadataTooltip {
+    this.checked = true;
+    this.metadata = new MetadataTooltip();
+    return this.metadata;
+  }
+
   /**
    * Update date in tooltip
    *
    * @memberof TooltipHandler
    */
   updateDate() {
-    const currentDateTime = new Date();
-    this.lastChange =
-      currentDateTime.getFullYear() +
-      '-' +
-      (currentDateTime.getMonth() + 1).toLocaleString('en-US', {
-        minimumIntegerDigits: 2,
-        useGrouping: false,
-      }) +
-      '-' +
-      currentDateTime.getDate().toLocaleString('en-US', {
-        minimumIntegerDigits: 2,
-        useGrouping: false,
-      }) +
-      ' ' +
-      currentDateTime.getHours().toLocaleString('en-US', {
-        minimumIntegerDigits: 2,
-        useGrouping: false,
-      }) +
-      ':' +
-      currentDateTime.getMinutes().toLocaleString('en-US', {
-        minimumIntegerDigits: 2,
-        useGrouping: false,
-      }) +
-      ':' +
-      currentDateTime.getSeconds().toLocaleString('en-US', {
-        minimumIntegerDigits: 2,
-        useGrouping: false,
-      });
+    this.lastChange = $GF.getCurrentDate();
   }
 
   destroy() {
     this.metrics.clear();
-    if (this.mxcell.GF_tooltipHandler) {
-      delete this.mxcell.GF_tooltipHandler;
-    }
   }
 
   getDiv(parentDiv: HTMLDivElement): HTMLDivElement | null {
@@ -101,11 +79,17 @@ export class TooltipHandler {
     if (parentDiv !== undefined) {
       parentDiv.appendChild(div);
     }
+    // Values + Graphs
     if (this.metrics.size > 0) {
       this.getDateDiv(div);
       this.metrics.forEach((metric: MetricTooltip) => {
         metric.getDiv(div);
       });
+    }
+
+    // Metadatas
+    if (this.metadata !== undefined && this.metadata !== null) {
+      this.metadata.getDiv(div);
     }
     this.div = div;
     return div;
@@ -113,7 +97,7 @@ export class TooltipHandler {
 
   getDateDiv(parentDiv: HTMLDivElement) {
     const div = document.createElement('div');
-    div.id = this.mxcell.mxObjectId + '_DATE';
+    // div.id = this.mxcell.mxObjectId + '_DATE';
     if (parentDiv !== undefined) {
       parentDiv.appendChild(div);
     }
@@ -217,7 +201,7 @@ export class MetricTooltip {
         graph = new BarGraphTooltip();
         break;
       default:
-        $GF.log.error('Graph type unknow', type);
+        GFLog.error('Graph type unknow', type);
         graph = new BarGraphTooltip();
         break;
     }
@@ -357,7 +341,8 @@ class LineGraphTooltip extends GraphTooltip {
   getDiv(parentDiv: HTMLDivElement): HTMLDivElement {
     if (this.metric) {
       let log = this.scaleType === 'log' ? true : false;
-      this.data.series[0]['data'] = this.metric.getData(this.column, log);
+      let series: any = this.data.series[0];
+      series['data'] = this.metric.getData(this.column, log);
     }
     const div = document.createElement('div');
     const color = this.color;
@@ -450,7 +435,8 @@ class BarGraphTooltip extends GraphTooltip {
   getDiv(parentDiv: HTMLDivElement): HTMLDivElement {
     if (this.metric) {
       let log = this.scaleType === 'log' ? true : false;
-      this.data.series[0]['data'] = this.metric.getData(this.column, log);
+      let series: any = this.data.series[0];
+      series['data'] = this.metric.getData(this.column, log);
     }
     const div = document.createElement('div');
     const color = this.color;
@@ -471,7 +457,8 @@ class BarGraphTooltip extends GraphTooltip {
 
     this.chart = new Chartist.Bar(div, this.data, this.chartistOptions);
     let seq = 0;
-    const length = this.data.series[0]['data'].length;
+    const series: any = this.data.series[0]
+    const length = series['data'].length;
     const delays = Math.round(50 / (length / 10));
     const durations = Math.round(250 / (length / 10));
     this.chart.on('draw', (data: any) => {
@@ -491,6 +478,38 @@ class BarGraphTooltip extends GraphTooltip {
         });
       }
     });
+    return div;
+  }
+}
+
+class MetadataTooltip {
+  enableMetadata =true;
+  div: HTMLDivElement | undefined = undefined;
+  xcell: XCell | undefined = undefined;
+  constructor() {}
+
+  setXCell(cell: XCell): this {
+    this.xcell = cell;
+    return this;
+  }
+
+  getDiv(parentDiv: HTMLDivElement): HTMLDivElement {
+    const div = document.createElement('div');
+    div.className = 'tooltip-metric';
+    this.div = div;
+    if (parentDiv !== undefined) {
+      parentDiv.appendChild(div);
+    }
+    if (this.xcell !== undefined) {
+      const md = this.xcell.getMetadatas();
+      md.forEach((v, k, m) => {
+        if (k !== undefined && k !== null && k.length > 0 && v !== undefined && v !== null && v.length > 0) {
+          const md = document.createElement('div');
+          md.innerHTML = `${k} : <b>${mxUtils.htmlEntities(v)}</b>`;
+          div.appendChild(md);
+        }
+      });
+    }
     return div;
   }
 }

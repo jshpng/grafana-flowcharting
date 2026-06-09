@@ -1,8 +1,19 @@
-import XGraph from './graph_class';
-import { Rule, EventMap } from './rule_class';
-import { Metric } from './metric_class';
-import { TooltipHandler } from './tooltipHandler';
-import { $GF, GFVariables } from 'globals_class';
+import { XGraph } from 'graph_class';
+import { Rule } from 'rule_class';
+import { EventMap } from 'mapping_class';
+import { TooltipHandler } from 'tooltipHandler';
+import { $GF, GFVariables, GFLog, GFCONSTANT } from 'globals_class';
+import { XCell } from 'cell_class';
+import { ObjectMetric } from 'metric_class';
+import { GFEvents } from 'flowcharting_base';
+
+const stateSignalsArray = ['state_initialized', 'state_updated', 'state_freed'] as const;
+type stateSignals = typeof stateSignalsArray[number];
+
+const DEBUG = false;
+const _log = (...args: any) => {
+  DEBUG && console.log(...args);
+};
 
 /**
  * Class for state of one cell
@@ -11,13 +22,9 @@ import { $GF, GFVariables } from 'globals_class';
  * @class State
  */
 export class State {
-  mxcell: mxCell; // mxCell State
-  cellId: string; // cell ID in mxcell
-  newcellId: string | undefined; // for inspect mode
-  previousId: string | undefined; // for inspect mode
-  edited: boolean | undefined; // if modified in inspector
-  edit: boolean | undefined; // if modified in inspector
-  xgraph: XGraph;
+  private readonly $gf: $GF;
+  xcell: XCell; // mxCell State
+  uid: string; // cell ID in mxcell
   changed = false;
   matched = false;
   shapeState: ShapeState;
@@ -26,11 +33,19 @@ export class State {
   eventState: EventState;
   textState: TextState;
   linkState: LinkState;
-  variables: GFVariables;
-  status: Map<string, any>;
+  private _variables: GFVariables;
+  private _status: Map<string, any>;
+  private _ObjStates: [ShapeState, TooltipState, IconState, EventState, TextState, LinkState];
   globalLevel = -1;
+  highestFormattedValue = '';
+  highestValue: any = undefined;
   tooltipHandler: TooltipHandler | null = null;
-  originalText: string;
+  reduce = true;
+  private _rules: Map<string, Rule> = new Map();
+  currRules: string[] = [];
+  currMetrics: string[] = [];
+  events: GFEvents<stateSignals> = GFEvents.create(stateSignalsArray);
+  // originalText: string;
 
   /**
    * Creates an instance of State.
@@ -38,44 +53,100 @@ export class State {
    * @param {XGraph} xgraph
    * @memberof State
    */
-  constructor(mxcell: mxCell, xgraph: XGraph) {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'constructor()');
-    this.mxcell = mxcell;
-    this.cellId = mxcell.id;
-    this.xgraph = xgraph;
-    this.shapeState = new ShapeState(xgraph, mxcell);
-    this.tooltipState = new TooltipState(xgraph, mxcell);
-    this.iconState = new IconState(xgraph, mxcell);
-    this.eventState = new EventState(xgraph, mxcell);
-    this.textState = new TextState(xgraph, mxcell);
-    this.linkState = new LinkState(xgraph, mxcell);
-    this.variables = $GF.createLocalVars();
-    this.status = new Map();
+  constructor($gf: $GF, xcell: XCell, xgraph: XGraph) {
+    this.$gf = $gf;
+    this.uid = $GF.genUid(this.constructor.name);
+    this.xcell = xcell;
+    // this._xgraph = xgraph;
+    this.shapeState = new ShapeState(xgraph, xcell);
+    this.tooltipState = new TooltipState(xgraph, xcell);
+    this.iconState = new IconState(xgraph, xcell);
+    this.eventState = new EventState(xgraph, xcell);
+    this.textState = new TextState(xgraph, xcell);
+    this.linkState = new LinkState(xgraph, xcell);
+    this._ObjStates = [
+      this.shapeState,
+      this.tooltipState,
+      this.iconState,
+      this.eventState,
+      this.textState,
+      this.linkState,
+    ];
+    this._variables = GFVariables.create();
+    this._status = new Map();
     this.tooltipHandler = null;
-    this.mxcell.GF_tooltipHandler = null;
-    this.originalText = this.xgraph.getLabelCell(mxcell);
-    trc.after();
+    this.init();
   }
 
-  /**
-   * Reset/empty/clear/destroy it
-   *
-   * @returns {this}
-   * @memberof State
-   */
-  clear(): this {
+  //############################################################################
+  //### INIT/UPDATE/CHANGE/FREE/CLEAR
+  //############################################################################
+  init() {
+    this._initCycle();
+    this.$gf.events.connect('data_updated', this, this._on_global_data_received.bind(this));
+    this.$gf.events.connect('data_processed', this, this._on_global_data_processed.bind(this));
+    this.$gf.rulesHandler?.events.connect('rule_changed', this, this._on_ruleHandler_rule_changed.bind(this));
+    this.$gf.rulesHandler?.events.connect('rule_updated', this, this._on_ruleHandler_rule_updated.bind(this));
+    this.$gf.rulesHandler?.events.connect('rule_created', this, this._on_ruleHandler_rule_created.bind(this));
+    this.$gf.rulesHandler?.events.connect('rule_deleted', this, this._on_ruleHandler_rule_deleted.bind(this));
+    this.events.emit('state_initialized', this);
     return this;
   }
+
+  async update() {
+    await this._initCycle();
+    await this._setCycle();
+    this._applyCycle();
+    this.events.emit('state_updated', this);
+    return;
+  }
+
+  change() {
+    return this;
+  }
+
+  clear(): this {
+    this.currMetrics = [];
+    this.currRules = [];
+    return this;
+  }
+
+  async free() {
+    this.clear();
+    this.reset();
+    this.$gf.events.disconnect('data_updated', this);
+    this.$gf.events.disconnect('data_processed', this);
+    this.$gf.rulesHandler?.events.disconnect('rule_updated', this);
+    this.$gf.rulesHandler?.events.disconnect('rule_changed', this);
+    this.$gf.rulesHandler?.events.disconnect('rule_created', this);
+    this.$gf.rulesHandler?.events.disconnect('rule_deleted', this);
+    this.events.clear();
+    await this.events.emit('state_freed', this);
+  }
+
+  //############################################################################
+  //### ACCESSORS
+  //############################################################################
+  getXCell(): XCell {
+    return this.xcell;
+  }
+
+  getLevel(): number {
+    return this.globalLevel;
+  }
+
+  //############################################################################
+  //### LOGIC
+  //############################################################################
 
   /**
    * Call applyState() asynchronously
    *
    * @memberof State
    */
-  async async_applyState() {
-    // new Promise (this.applyState.bind(this));
-    this.applyState();
-  }
+  // async async_applyCycle() {
+  //   this.applyCycle();
+  // }
 
   /**
    * Define state according to 1 rule and 1 serie without apply display
@@ -85,106 +156,132 @@ export class State {
    * @param {Metric} metric
    * @memberof State
    */
-  setState(rule: Rule, metric: Metric): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'setState()');
-    if (!rule.isHidden() && rule.matchMetric(metric)) {
+  private async _setCycle(rule?: Rule) {
+    const funcName = 'setCycle';
+    GFLog.debug(`${this.constructor.name}.${funcName}() : ${this.uid}`);
+    const rules = rule === undefined ? Array.from(this._rules.values()) : [rule];
+    rules.forEach((r: Rule) => {
       let beginPerf = Date.now();
-      const shapeMaps = rule.getShapeMaps();
-      const textMaps = rule.getTextMaps();
-      const linkMaps = rule.getLinkMaps();
-      const eventMaps = rule.getEventMaps();
-      const value = rule.getValueForMetric(metric);
-      const FormattedValue = rule.getFormattedValue(value);
-      const level = rule.getThresholdLevel(value);
-      const color =
-        rule.data.gradient && rule.data.type === 'number' ? rule.getColorForValue(value) : rule.getColorForLevel(level);
-      this.variables.set($GF.CONSTANTS.VAR_STR_RULENAME, rule.data.alias);
-      this.variables.set($GF.CONSTANTS.VAR_NUM_VALUE, value);
-      this.variables.set($GF.CONSTANTS.VAR_STR_FORMATED, FormattedValue);
-      this.variables.set($GF.CONSTANTS.VAR_NUM_LEVEL, level);
-      this.variables.set($GF.CONSTANTS.VAR_STR_COLOR, color);
+      if (!r.hidden) {
+        const shapeMaps = r.getShapeMaps();
+        const textMaps = r.getTextMaps();
+        const linkMaps = r.getLinkMaps();
+        const eventMaps = r.getEventMaps();
+        this._variables.set(GFCONSTANT.VAR_STR_RULENAME, r.data.alias);
+        const m = Array.from(r.getMetrics().values());
+        m.forEach((metric) => {
+          try {
+            this.currMetrics.push(metric.getName());
+            this._variables.set(GFCONSTANT.VAR_STR_METRIC, metric.getName);
+          } catch (error) {
+            GFLog.error(error);
+          }
+          const value = r.getValueForMetric(metric);
+          const FormattedValue = r.getFormattedValue(value);
+          const level = r.getThresholdLevel(value);
+          const color = r.getThresholdColor(value);
+          this._variables.set(GFCONSTANT.VAR_NUM_VALUE, value);
+          this._variables.set(GFCONSTANT.VAR_STR_FORMATED, FormattedValue);
+          this._variables.set(GFCONSTANT.VAR_NUM_LEVEL, level);
+          this._variables.set(GFCONSTANT.VAR_STR_COLOR, color);
+          this._variables.set(GFCONSTANT.VAR_STR_DATE, $GF.getCurrentDate());
 
-      // SHAPE
-      let cellProp = this.getCellProp(rule.data.shapeProp);
-      shapeMaps.forEach(shape => {
-        let k = shape.data.style;
-        if (!shape.isHidden() && shape.match(cellProp, rule.data.shapeRegEx)) {
-          let v: any = color;
-          this.matched = true;
-          this.globalLevel = level > this.globalLevel ? level : this.globalLevel;
-          if (shape.toColorize(level)) {
-            this.shapeState.set(k, v, level) && this.status.set(k, v);
-          }
-          // TOOLTIP
-          if (rule.toTooltipize(level)) {
-            k = 'tooltip';
-            v = true;
-            this.tooltipState.set('tooltip', true, level) && this.status.set(k, v);
-            this.tooltipState.setTooltip(rule, metric, color, FormattedValue);
-          }
-          // ICONS
-          if (rule.toIconize(level)) {
-            k = 'icon';
-            v = true;
-            this.iconState.set('icon', true, level) && this.status.set(k, v);
-          }
-        }
-      });
+          // SHAPE
+          let matchedRule = false;
+          let mapOptions = r.getShapeMapOptions();
+          let cellValue = this.xcell.getDefaultValues(mapOptions);
+          shapeMaps.forEach((shape) => {
+            let k = shape.data.style;
+            if (!shape.hidden && shape.match(cellValue, mapOptions, this._variables)) {
+              let v: any = color;
+              if (shape.isEligible(level)) {
+                matchedRule = true;
+                this.matched = true;
+                this.shapeState.set(k, v, level) && this._status.set(k, v);
+              }
 
-      // TEXT
-      cellProp = this.getCellProp(rule.data.textProp);
-      textMaps.forEach(text => {
-        const k = 'label';
-        if (!text.isHidden() && text.match(cellProp, rule.data.textRegEx) && text.toLabelize(level)) {
-          if (text.toLabelize(level)) {
-            this.matched = true;
-            this.globalLevel = level > this.globalLevel ? level : this.globalLevel;
-            const textScoped = this.variables.replaceText(FormattedValue);
-            const v = text.getReplaceText(this.textState.getMatchValue(k), textScoped);
-            this.textState.set(k, v, level) && this.status.set(k, v);
-          }
-        }
-      });
+              // TOOLTIP
+              if (r.toTooltipize(level)) {
+                k = 'tooltip';
+                v = true;
+                this.tooltipState.set('tooltip', true, level) && this._status.set(k, v);
+                this.tooltipState.setTooltip(r, metric, color, FormattedValue, this.xcell.getMetadatas());
+              }
+              // ICONS
+              if (r.toIconize(level)) {
+                k = 'icon';
+                v = true;
+                this.iconState.set('icon', true, level) && this._status.set(k, v);
+              }
+            }
+          });
 
-      // EVENTS
-      cellProp = this.getCellProp(rule.data.eventProp);
-      eventMaps.forEach(event => {
-        const k = event.data.style;
-        if (!event.isHidden() && event.match(cellProp, rule.data.eventRegEx) && event.toEventable(level)) {
-          if (event.toEventable(level)) {
-            this.matched = true;
-            this.globalLevel = level > this.globalLevel ? level : this.globalLevel;
-            const v = this.variables.eval(event.data.value);
-            this.eventState.set(k, v, level) && this.status.set(k, v);
-          }
-        }
-      });
+          // TEXT
+          mapOptions = r.getTextMapOptions();
+          cellValue = this.xcell.getDefaultValues(mapOptions);
+          textMaps.forEach((text) => {
+            const k = 'label';
+            if (!text.hidden && text.match(cellValue, mapOptions, this._variables)) {
+              if (text.isEligible(level)) {
+                matchedRule = true;
+                this.matched = true;
+                const textScoped = this._variables.replaceText(FormattedValue);
+                const v = text.getReplaceText(this.textState.getMatchValue(k), textScoped);
+                this.textState.set(k, v, level) && this._status.set(k, v);
+              }
+            }
+          });
 
-      // LINK
-      cellProp = this.getCellProp(rule.data.linkProp);
-      linkMaps.forEach(link => {
-        const k = 'link';
-        if (!link.isHidden() && link.match(cellProp, rule.data.linkRegEx)) {
-          if (link.toLinkable(level)) {
-            this.matched = true;
-            this.globalLevel = level > this.globalLevel ? level : this.globalLevel;
-            const v = this.variables.replaceText(link.getLink());
-            this.linkState.set(k, v, level) && this.status.set(k, v);
-          }
-        }
-      });
+          // EVENTS
+          mapOptions = r.getEventMapOptions();
+          cellValue = this.xcell.getDefaultValues(mapOptions);
+          eventMaps.forEach((event) => {
+            const k = event.data.style;
+            if (!event.hidden && event.match(cellValue, mapOptions, this._variables)) {
+              if (event.isEligible(level)) {
+                matchedRule = true;
+                this.matched = true;
+                const v = this._variables.eval(event.data.value);
+                this.eventState.set(k, v, level) && this._status.set(k, v);
+              }
+            }
+          });
 
-      if (level >= rule.highestLevel && this.matched) {
-        rule.highestLevel = level;
-        rule.highestValue = value;
-        rule.highestFormattedValue = FormattedValue;
-        rule.highestColor = color;
+          // LINK
+          mapOptions = r.getEventMapOptions();
+          cellValue = this.xcell.getDefaultValues(mapOptions);
+          linkMaps.forEach((link) => {
+            const k = 'link';
+            if (!link.hidden && link.match(cellValue, mapOptions, this._variables)) {
+              if (link.isEligible(level)) {
+                matchedRule = true;
+                this.matched = true;
+                const v = this._variables.replaceText(link.getLink());
+                this.linkState.set(k, v, level) && this._status.set(k, v);
+              }
+            }
+          });
+
+          if (matchedRule) {
+            this.currRules.push(r.data.alias);
+            if (level > this.globalLevel) {
+              this.globalLevel = level;
+              this.highestValue = value;
+              this.highestFormattedValue = FormattedValue;
+            }
+            if (level >= r.highestLevel) {
+              r.highestLevel = level;
+              r.highestValue = value;
+              r.highestFormattedValue = FormattedValue;
+              r.highestColor = color;
+            }
+          }
+        });
       }
       let endPerf = Date.now();
-      rule.execTimes += endPerf - beginPerf;
-    }
-    trc.after();
-    return this;
+      r.execTimes += endPerf - beginPerf;
+    });
+    return;
   }
 
   /**
@@ -194,43 +291,17 @@ export class State {
    * @returns {this}
    * @memberof State
    */
-  unsetState(): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'unsetState()');
+  // TODO :
+  // [ ] : never called
+  // [ ] : How to reset state when rules unapplied
+  _unsetState(): this {
     this.eventState.unset();
     this.textState.unset();
     this.linkState.unset();
     this.tooltipState.unset();
     this.iconState.unset();
     this.matched = false;
-    trc.after();
     return this;
-  }
-
-  /**
-   *
-   *
-   * @param {string} prop - id|value
-   * @returns {string|null} return original value of id or label of cell
-   * @memberof State
-   */
-  getCellProp(prop: gf.TPropertieKey): string | null {
-    if (prop === 'id') {
-      return this.cellId;
-    }
-    if (prop === 'value') {
-      return this.originalText;
-    }
-    return null;
-  }
-
-  /**
-   * Get the highest/global level
-   *
-   * @returns {number}
-   * @memberof State
-   */
-  getLevel(): number {
-    return this.globalLevel;
   }
 
   /**
@@ -243,35 +314,22 @@ export class State {
     return this.globalLevel === -1 ? '' : this.globalLevel.toString();
   }
 
-  /**
-   * Give value of status
-   *
-   * @param {string} key
-   * @returns {string}
-   * @memberof State
-   */
-  getStatus(key: string): string {
-    let style: string | null | undefined = this.status.get(key);
+  // TODO : what for and why ?
+  getStatus(key: gf.TStyleKeys): string {
+    let style: string | null | undefined = this._status.get(key);
     if (style !== undefined && style !== null) {
       return style;
     }
-    style = this.xgraph.getStyleCell(this.mxcell, key);
+    style = this.xcell.getStyle(key);
     if (style === null) {
       style = '';
     }
-    this.status.set(key, style);
+    this._status.set(key, style);
     return style;
   }
 
-  /**
-   * Indicate if have a status for this key
-   *
-   * @param {string} key
-   * @memberof State
-   */
-
   haveStatus(key: string): boolean {
-    return this.status.has(key);
+    return this._status.has(key);
   }
 
   /**
@@ -281,7 +339,7 @@ export class State {
    * @memberof State
    */
   isShape(): boolean {
-    return this.mxcell.isVertex();
+    return this.xcell.getMxCell().isVertex();
   }
 
   /**
@@ -291,7 +349,37 @@ export class State {
    * @memberof State
    */
   isConnector(): boolean {
-    return this.mxcell.isEdge();
+    return this.xcell.getMxCell().isEdge();
+  }
+
+  /**
+   * Return the name of the shape
+   *
+   * @returns {string}
+   * @memberof State
+   */
+  getShapeName(): string {
+    if (this.xcell) {
+      const name = this.xcell.getStyle('shape');
+      if (name === null) {
+        return '';
+      }
+      return name;
+    }
+    return 'Unknown';
+  }
+
+  /**
+   *Return all styles/properties 'draw.io'
+   *
+   * @returns {string}
+   * @memberof State
+   */
+  getShapeStyles(): string {
+    if (this.xcell) {
+      return this.xcell.getMxCell().style;
+    }
+    return 'Unknown';
   }
 
   /**
@@ -300,19 +388,16 @@ export class State {
    * @returns {this}
    * @memberof State
    */
-  applyState(): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'applyState()');
+  private async _applyCycle() {
+    const funcName = 'applyCycle';
+    GFLog.debug(`${this.constructor.name}.${funcName}() : ${this.uid}`);
     if (this.matched || this.changed) {
       this.changed = true;
-      this.shapeState.apply();
-      this.tooltipState.apply();
-      this.iconState.apply();
-      this.textState.apply();
-      this.eventState.apply();
-      this.linkState.apply();
+      return this._ObjStates.map(async (o: { apply: CallableFunction }) => {
+        o.apply();
+      });
     }
-    trc.after();
-    return this;
+    return;
   }
 
   /**
@@ -322,18 +407,15 @@ export class State {
    * @memberof State
    */
   reset(): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'reset()');
-    this.shapeState.reset();
-    this.tooltipState.reset();
-    this.iconState.reset();
-    this.textState.reset();
-    this.eventState.reset();
-    this.linkState.reset();
-    this.variables.clear();
-    this.status.clear();
+    this._ObjStates.map(async (o: { reset: CallableFunction }) => {
+      o.reset();
+    });
+    this._variables.clear();
+    this._status.clear();
     this.globalLevel = -1;
+    this.highestFormattedValue = '';
+    this.highestValue = undefined;
     this.changed = false;
-    trc.after();
     return this;
   }
 
@@ -343,21 +425,24 @@ export class State {
    * @returns {this}
    * @memberof State
    */
-  prepare(): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'prepare()');
+  private async _initCycle() {
+    const funcName = 'initCycle';
+    GFLog.debug(`${this.constructor.name}.${funcName}() : ${this.uid}`);
     if (this.changed) {
-      this.shapeState.prepare();
-      this.tooltipState.prepare();
-      this.iconState.prepare();
-      this.textState.prepare();
-      this.eventState.prepare();
-      this.linkState.prepare();
-      this.variables.clear();
-      this.status.clear();
+      await Promise.all(
+        this._ObjStates.map(async (o: { prepare: CallableFunction }) => {
+          o.prepare();
+        })
+      );
+      this._variables.clear();
+      this._status.clear();
       this.globalLevel = -1;
+      this.highestFormattedValue = '';
+      this.currMetrics = [];
+      this.currRules = [];
+      this.highestValue = undefined;
       this.matched = false;
     }
-    trc.after();
     return this;
   }
 
@@ -368,7 +453,7 @@ export class State {
    * @memberof State
    */
   highlightCell(): this {
-    this.xgraph.highlightCell(this.mxcell);
+    this.xcell.highlight();
     return this;
   }
 
@@ -379,8 +464,141 @@ export class State {
    * @memberof State
    */
   unhighlightCell(): this {
-    this.xgraph.unhighlightCell(this.mxcell);
+    this.xcell.highlight(false);
     return this;
+  }
+
+  //
+  // Rules
+  //
+
+  /**
+   * Match rule
+   *
+   * @param {*} rule
+   * @returns {boolean}
+   * @memberof State
+   */
+  private _matchRule(rule: Rule): boolean {
+    let mapOptions = rule.getShapeMapOptions();
+    let cellValue = this.xcell.getDefaultValues(mapOptions);
+    if (rule.matchShape(cellValue, mapOptions)) {
+      return true;
+    }
+    mapOptions = rule.getTextMapOptions();
+    cellValue = this.xcell.getDefaultValues(mapOptions);
+    if (rule.matchText(cellValue, mapOptions)) {
+      return true;
+    }
+    mapOptions = rule.getLinkMapOptions();
+    cellValue = this.xcell.getDefaultValues(mapOptions);
+    if (rule.matchLink(cellValue, mapOptions)) {
+      return true;
+    }
+    mapOptions = rule.getEventMapOptions();
+    cellValue = this.xcell.getDefaultValues(mapOptions);
+    if (rule.matchEvent(cellValue, mapOptions)) {
+      return true;
+    }
+    return false;
+  }
+
+  // private _clearRules(): this {
+  //   this._rules.clear();
+  //   this._completed = false;
+  //   return this;
+  // }
+
+  private _updateRule(rule?: Rule): this {
+    if (rule !== null && rule !== undefined) {
+      if (this._matchRule(rule)) {
+        this._rules.set(rule.uid, rule);
+      } else {
+        this._rules.delete(rule.uid);
+      }
+    }
+    return this;
+  }
+
+  private _haveRule(rule: Rule): boolean {
+    return this._rules.has(rule.uid);
+  }
+
+  removeRule(rule: Rule): this {
+    if (rule !== null && rule !== undefined && this.hasRule(rule)) {
+      this._rules.delete(rule.uid);
+      this.change();
+      // this.complete();
+    }
+    return this;
+  }
+
+  hasRule(rule?: Rule): boolean {
+    if (rule) {
+      return this._rules.has(rule.uid);
+    }
+    return false;
+  }
+
+  // changeWithRule(rule: Rule): this {
+  //   if (rule !== null && rule !== undefined) {
+  //     if (this._matchRule(rule) || this.hasRule(rule)) {
+  //       if (this._completed) {
+  //         this._completed = false;
+  //         this.initCycle();
+  //       }
+  //       this._updateRule(rule);
+  //     }
+  //   }
+  //   this.change();
+  //   return this;
+  // }
+
+  // updateWithRule(rule: Rule): this {
+  //   if (this.hasRule(rule)) {
+  //     if (this._completed) {
+  //       this._completed = false;
+  //       this.initCycle();
+  //     }
+  //     this.setCycle(rule);
+  //   }
+  //   this.events.emit('state_updated', this);
+  //   return this;
+  // }
+
+  //###########################################################################
+  //### EVENTS
+  //###########################################################################
+  private _on_global_data_received() {
+    _log('📬', this.constructor.name, '_on_global_data_received');
+  }
+
+  private _on_global_data_processed() {
+    _log('📬', this.constructor.name, '_on_global_data_processed');
+    this.update();
+  }
+
+  private _on_ruleHandler_rule_changed(rule: Rule) {
+    _log('📬', this.constructor.name, '_on_ruleHandler_rule_changed');
+    if (this._haveRule(rule) || this._matchRule(rule)) {
+      this._updateRule(rule);
+      this.update();
+    }
+  }
+
+  private _on_ruleHandler_rule_updated(rule: Rule) {
+    _log('📬', this.constructor.name, '_on_ruleHandler_rule_updated');
+    this._updateRule(rule);
+  }
+
+  private _on_ruleHandler_rule_created(rule: Rule) {
+    _log('📬', this.constructor.name, '_on_ruleHandler_rule_created');
+    this._updateRule(rule);
+  }
+
+  private _on_ruleHandler_rule_deleted(rule: Rule) {
+    _log('📬', this.constructor.name, '_on_ruleHandler_rule_deleted');
+    this.removeRule(rule);
   }
 }
 
@@ -391,70 +609,79 @@ export class State {
  */
 export class GFState {
   xgraph: XGraph;
-  mxcell: mxCell;
+  xcell: XCell;
   keys: string[] = [];
   matchedKey: Map<string, boolean> = new Map();
+  ackKey: Set<string> = new Set();
   changedKey: Map<string, boolean> = new Map();
-  originalValue: Map<string, any> = new Map();
+  defaultValue: Map<string, any> = new Map();
   matchValue: Map<string, any> = new Map();
-  static DEFAULTLEVEL: number = -1;
-  // lastValue: Map<string, any> = new Map(); To not apply the same value
+  static DEFAULTLEVEL = -1;
   matchLevel: Map<string, number> = new Map();
 
   constructor(xgraph: XGraph, mxcell: mxCell) {
     this.xgraph = xgraph;
-    this.mxcell = mxcell;
+    this.xcell = mxcell;
     this.init_core();
-  }
-
-  /**
-   * Reset/clear/empty/destroy
-   *
-   * @memberof GFState
-   */
-  clear() {
-    this.keys = [];
-    this.matchedKey.clear();
-    this.changedKey.clear();
-    this.originalValue.clear();
-    this.matchValue.clear();
-    this.matchLevel.clear();
   }
 
   init_core() {}
 
   addValue(key: string, value: any) {
     if (!this.hasKey(key)) {
-      // _GF.log.warn('GFState.addValue()', key, 'not found');
       this.keys.push(key);
     }
-    this.originalValue.set(key, value);
+    this.defaultValue.set(key, value);
     this.matchValue.set(key, value);
-    // this.lastValue.set(key, value); To not apply the same value
     this.matchLevel.set(key, GFState.DEFAULTLEVEL);
     this.matchedKey.set(key, false);
     this.changedKey.set(key, false);
-    // $GF.log.debug(
-    //   'GFState.addValue from ' + this.constructor.name + ' [' + this.mxcell.id + '] KEY=' + key + ' VALUE=' + value
-    // );
   }
 
   hasKey(key: string): boolean {
     return this.keys.includes(key);
   }
 
-  getOriginalValue(key: string): any | undefined {
+  getDefaultValue(key: string): any | undefined {
     if (!this.hasKey(key)) {
-      this.originalValue.set(key, this.default_core(key));
+      this.defaultValue.set(key, this.default_core(key));
     }
-    return this.originalValue.get(key);
+    return this.defaultValue.get(key);
   }
 
   getMatchValue(key: string): any | undefined {
     if (!this.hasKey(key)) {
-      this.matchValue.set(key, this.getOriginalValue(key));
+      this.matchValue.set(key, this.getDefaultValue(key));
     }
     return this.matchValue.get(key);
+  }
+
+  getTargetValue(key: string): any | undefined {
+    if (this.isMatched(key)) {
+      return this.getMatchValue(key);
+    }
+    if (this.isChanged(key)) {
+      return this.getDefaultValue(key);
+    }
+    return undefined;
+  }
+
+  ack(key: string): this {
+    if (key !== undefined) {
+      if (this.isMatched(key)) {
+        this.matchedKey.set(key, false);
+        this.changedKey.set(key, true);
+      } else if (this.isChanged(key)) {
+        this.matchedKey.set(key, false);
+        this.changedKey.set(key, false);
+      }
+      this.ackKey.add(key);
+    }
+    return this;
+  }
+
+  isAcked(key: string) {
+    return this.ackKey.has(key);
   }
 
   /**
@@ -482,28 +709,25 @@ export class GFState {
     return false;
   }
 
-  apply(key?: string): this {
+  async apply(key?: string) {
     if (key !== undefined) {
-      if (this.isMatched(key)) {
-        $GF.log.debug('GFState.apply from ' + this.constructor.name + ' [' + this.mxcell.id + '] MATCHED KEY=' + key);
+      if (this.isMatched(key) && !this.isAcked(key)) {
         let value = this.getMatchValue(key);
         try {
           this.apply_core(key, value);
         } catch (error) {
-          $GF.log.error('Error on reset for key ' + key, error);
+          GFLog.error('Error on reset for key ' + key, error);
         }
-        this.changedKey.set(key, true);
-        this.matchedKey.set(key, false);
-      } else if (this.isChanged(key)) {
-        $GF.log.debug('GFState.apply from ' + this.constructor.name + ' [' + this.mxcell.id + '] CHANGED KEY=' + key);
+        this.ack(key);
+      } else if (this.isChanged(key) && !this.isAcked(key)) {
         this.reset(key);
+        this.ack(key);
       }
     } else {
-      this.keys.forEach(key => {
+      this.keys.forEach((key) => {
         this.apply(key);
       });
     }
-    return this;
   }
 
   default_core(key: any): any {
@@ -517,7 +741,7 @@ export class GFState {
       return this.matchedKey.get(key) === true;
     }
     let matched = false;
-    this.keys.forEach(key => {
+    this.keys.forEach((key) => {
       matched = this.isMatched(key) || matched;
     });
     return matched;
@@ -528,7 +752,7 @@ export class GFState {
       return this.changedKey.get(key) === true;
     }
     let changed = false;
-    this.keys.forEach(key => {
+    this.keys.forEach((key) => {
       changed = this.isChanged(key) ? true : changed;
     });
     return changed;
@@ -540,17 +764,19 @@ export class GFState {
       return level !== undefined ? level : GFState.DEFAULTLEVEL;
     }
     let level = GFState.DEFAULTLEVEL;
-    this.keys.forEach(key => (level = Math.max(this.getLevel(key))));
+    this.keys.forEach((key) => {
+      level = Math.max(this.getLevel(key), level);
+    });
     return level;
   }
 
   unset(key?: string): this {
     if (key !== undefined) {
-      this.matchValue.set(key, this.originalValue.get(key));
+      this.matchValue.set(key, this.defaultValue.get(key));
       this.matchedKey.set(key, false);
       this.matchLevel.set(key, -1);
     } else {
-      this.keys.forEach(key => {
+      this.keys.forEach((key) => {
         this.unset(key);
       });
     }
@@ -559,18 +785,17 @@ export class GFState {
 
   reset(key?: string): this {
     if (key !== undefined) {
-      $GF.log.debug('GFState.reset from ' + this.constructor.name + ' [' + this.mxcell.id + '] KEY=' + key);
       this.unset(key);
-      let value = this.getOriginalValue(key);
+      let value = this.getDefaultValue(key);
       try {
         this.reset_core(key, value);
       } catch (error) {
-        $GF.log.error('Error on reset for key ' + key, error);
+        GFLog.error('Error on reset for key ' + key, error);
       }
       this.changedKey.set(key, false);
       this.matchedKey.set(key, false);
     } else {
-      this.keys.forEach(key => {
+      this.keys.forEach((key) => {
         this.reset(key);
       });
     }
@@ -580,6 +805,7 @@ export class GFState {
   reset_core(key: any, value: any) {}
 
   prepare(): this {
+    this.ackKey.clear();
     if (this.isChanged()) {
       this.unset();
     }
@@ -594,7 +820,7 @@ export class GFState {
  * @extends {GFState}
  */
 class EventState extends GFState {
-  keys: gf.TStyleEventKeys[] = [];
+  keys: gf.TTypeEventKeys[] = [];
   geo:
     | {
         x: number;
@@ -609,146 +835,137 @@ class EventState extends GFState {
   }
 
   init_core() {
-    // this.keys = $GF.CONSTANTS.EVENTMETHODS.map(x => x.value);
-    this.geo = this.xgraph.getSizeCell(this.mxcell);
+    // this.keys = GFCONSTANT.EVENTMETHODS.map(x => x.value);
+    this.geo = this.xcell.getDefaultDimension();
     // this.keys.forEach(key => {
     //   const value = this._get(key);
     //   this.addValue(key, value);
     // });
   }
 
-  default_core(key: gf.TStyleEventKeys): any {
+  default_core(key: gf.TTypeEventKeys): any {
     return this._get(key);
   }
 
-  async apply_core(key: gf.TStyleEventKeys, value: any) {
+  apply_core(key: gf.TTypeEventKeys, value: any) {
     if (value === undefined) {
       value = null;
     }
     this._set(key, value);
   }
 
-  async reset_core(key: gf.TStyleEventKeys, value: any) {
+  reset_core(key: gf.TTypeEventKeys, value: any) {
     if (value === undefined) {
       value = null;
     }
     this._set(key, value);
   }
 
-  _set(key: gf.TStyleEventKeys, value: any) {
-    if (value === undefined) {
+  _set(key: gf.TTypeEventKeys, value: any) {
+    if (value === undefined || value === 'null') {
       value = null;
     }
-    let beginValue: any = undefined;
-    const toUnset: boolean = this.isChanged(key) && !this.isMatched(key);
-    let className = '';
-    let newkey: gf.TStyleEventKeys | 'class' = key;
-    if (key.startsWith('class_')) {
-      newkey = 'class';
-      className = key.substring(6);
-    }
-    switch (newkey) {
+    switch (key) {
       case 'class':
-        if (toUnset) {
-          this.xgraph.unsetClassCell(this.mxcell, className);
-        } else {
-          this.xgraph.setClassCell(this.mxcell, className);
-        }
+        throw new Error('Class not implemented');
         break;
       case 'text':
         value = String(value);
-        this.xgraph.setLabelCell(this.mxcell, value);
+        this.xcell.setLabel(value);
         break;
-
+      case 'tpMetadata':
+        if (value !== null) {
+          const tbl = String(value).split('@');
+          if (tbl.length > 0) {
+            let k: any = tbl.shift();
+            let v: any = null;
+            if (tbl.length > 0) {
+              v = tbl.join('@');
+            }
+            this.xcell.setMetadata(k, v);
+          }
+        }
+        break;
+      case 'tpText':
+        if (value === undefined || value === null || value.length === 0 || value === 'null') {
+          value = null;
+        }
+        this.xcell.setMetadata('tooltip', value);
+        break;
       case 'visibility':
         value = String(value);
         if (value === '0') {
-          this.xgraph.hideCell(this.mxcell);
+          this.xcell.hide();
         } else if (value === '1') {
-          this.xgraph.showCell(this.mxcell);
+          this.xcell.hide(false);
         }
         break;
-
       case 'fold':
         value = String(value);
         if (value === '0') {
-          this.xgraph.collapseCell(this.mxcell);
+          this.xcell.collapse(true);
         } else if (value === '1') {
-          this.xgraph.expandCell(this.mxcell);
+          this.xcell.collapse(false);
         }
         break;
 
       case 'height':
-        if (this.geo !== undefined) {
-          let height = Number(value);
-          if (this.isMatched('height')) {
-            let width = this.isMatched('width') ? Number(this.getMatchValue('width')) : undefined;
-            this.xgraph.changeSizeCell(this.mxcell, width, height, this.geo);
-            this.unset('width');
-          } else {
-            if (!this.isMatched('width')) {
-              this.xgraph.resetSizeCell(this.mxcell, this.geo);
-              this.unset('width');
-            }
-          }
+        if (value !== undefined) {
+          const height = Number(value);
+          const width = this.getTargetValue('width');
+          this.ack('width');
+          this.xgraph.setAnimSizeCell(this.xcell, width, height);
         }
         break;
 
       case 'width':
-        if (this.geo !== undefined) {
-          let width = Number(value);
-          if (this.isMatched('width')) {
-            let height = this.isMatched('height') ? Number(this.getMatchValue('height')) : undefined;
-            this.xgraph.changeSizeCell(this.mxcell, width, height, this.geo);
-            this.unset('width');
-          } else {
-            if (!this.isMatched('height')) {
-              this.xgraph.resetSizeCell(this.mxcell, this.geo);
-              this.unset('height');
-            }
-          }
+        if (value !== undefined) {
+          const width = Number(value);
+          const height = this.getTargetValue('height');
+          this.ack('height');
+          this.xgraph.setAnimSizeCell(this.xcell, width, height);
         }
         break;
 
       case 'size':
         if (this.geo !== undefined) {
           let percent = Number(value);
-          this.xgraph.resizeCell(this.mxcell, percent, this.geo);
+          this.xgraph.setAnimZoomCell(this.xcell, percent);
         }
-        break;
-
-      case 'barPos':
-      case 'fontSize':
-      case 'opacity':
-      case 'textOpacity':
-      case 'rotation':
-        beginValue = this._get(key);
-        beginValue = beginValue === undefined ? EventMap.getDefaultValue(key) : beginValue;
-        this.xgraph.setStyleAnimCell(this.mxcell, key, value, beginValue);
         break;
 
       case 'blink':
         if (!!value) {
-          this.xgraph.blinkCell(this.mxcell, value);
+          this.xcell.blink(value);
         } else {
-          this.xgraph.unblinkCell(this.mxcell);
+          this.xcell.blink(value, false);
         }
         break;
 
       default:
-        this.xgraph.setStyleCell(this.mxcell, key, value);
+        const k: any = key;
+        if (XGraph.isMxGraphAnimStyle(key)) {
+          let beginValue = this._get(k);
+          beginValue = beginValue === undefined ? EventMap.getDefaultValue(k) : beginValue;
+          this.xgraph.setAnimStyleCell(this.xcell, k, value, beginValue);
+        } else if (XGraph.isMxGraphStyle(k)) {
+          this.xcell.setStyle(k, value);
+        } else {
+          throw new Error(`Unknow type ${k}`);
+        }
         break;
     }
   }
 
-  _get(key: gf.TStyleEventKeys): any {
+  _get(key: gf.TTypeEventKeys): any {
     switch (key) {
       case 'text':
-        return this.xgraph.getLabelCell(this.mxcell);
+        return this.xcell.getLabel();
         break;
 
       case 'visibility':
-        return this.xgraph.isVisibleCell(this.mxcell) === false ? '0' : '1';
+        // return this.xgraph.isVisibleCell(this.xcell) === false ? '0' : '1';
+        return !this.xcell.isHidden;
         break;
 
       case 'height':
@@ -759,20 +976,34 @@ class EventState extends GFState {
         return this.geo !== undefined ? this.geo.width : undefined;
         break;
 
+      case 'tpText':
+        return this.xcell.getMetadata('tooltip');
+        break;
+
+      case 'tpMetadata':
+        // TODO
+        return null;
+        break;
+
       case 'size':
         return 100;
         break;
 
       case 'fold':
-        return this.xgraph.isCollapsedCell(this.mxcell) === true ? '0' : '1';
+        return this.xcell.isCollapsed() === true ? '0' : '1';
         break;
 
       case 'blink':
-        return this.xgraph.geBlinkMxCell(this.mxcell);
+        return this.xcell.isBlink;
         break;
 
       default:
-        return this.xgraph.getStyleCell(this.mxcell, key);
+        if (XGraph.isMxGraphStyle(key)) {
+          const k: any = key;
+          return this.xcell.getStyle(k);
+        } else {
+          throw new Error(`Unknow type ${key}`);
+        }
         break;
     }
   }
@@ -792,15 +1023,15 @@ class TextState extends GFState {
   }
 
   default_core(key: any): string | null {
-    return this.xgraph.getLabelCell(this.mxcell);
+    return this.xcell.getLabel();
   }
 
-  async apply_core(key: string, value: any) {
-    this.xgraph.setLabelCell(this.mxcell, value);
+  apply_core(key: string, value: any) {
+    this.xcell.setLabel(value);
   }
 
-  async reset_core(key: string, value: any) {
-    this.xgraph.setLabelCell(this.mxcell, value);
+  reset_core(key: string, value: any) {
+    this.xcell.restoreLabel();
   }
 }
 
@@ -818,19 +1049,20 @@ class LinkState extends GFState {
   }
 
   default_core(key: any): string | null {
-    return this.xgraph.getLink(this.mxcell);
+    return this.xcell.getDefaultLink();
   }
 
-  async apply_core(key: string, value: any) {
-    this.xgraph.addLink(this.mxcell, value);
+  apply_core(key: string, value: any) {
+    this.xcell.setLink(value);
   }
 
-  async reset_core(key: string, value: any) {
-    if (value === undefined || value === null || value.length === 0) {
-      this.xgraph.removeLink(this.mxcell);
-    } else {
-      this.xgraph.addLink(this.mxcell, value);
-    }
+  reset_core(key: string, value: any) {
+    // if (value === undefined || value === null || value.length === 0) {
+    //   this.xgraph.removeLink(this.xcell);
+    // } else {
+    //   this.xgraph.addLink(this.xcell, value);
+    // }
+    this.xcell.restoreLink();
   }
 }
 
@@ -843,39 +1075,40 @@ class LinkState extends GFState {
 class ShapeState extends GFState {
   keys: gf.TStyleColorKeys[] = [];
   fullStylesString: string | undefined;
-  constructor(xgraph: XGraph, mxcell: mxCell) {
-    super(xgraph, mxcell);
+  constructor(xgraph: XGraph, xcell: XCell) {
+    super(xgraph, xcell);
     this.init_core();
   }
 
   init_core() {
-    //$GF.log.info('ShapeState [' + this.mxcell.id + ']');
-    // this.keys = $GF.CONSTANTS.COLORMETHODS.map(x => x.value);
+    // this.keys = GFCONSTANT.COLORMETHODS.map(x => x.value);
     // this.fullStylesString = this.mxcell.getStyle();
     // this.keys.forEach(key => {
     //   const value = this.xgraph.getStyleCell(this.mxcell, key);
     //   this.addValue(key, value);
-    //   $GF.log.debug('ShapeState [' + this.mxcell.id + '] Add value : ' + key, value);
+    //   GFLog.debug('ShapeState [' + this.mxcell.id + '] Add value : ' + key, value);
     // });
-    this.mxcell.GF_tooltipHandler = null;
+    // this.xcell.GF_tooltipHandler = null;
+    this.xcell.enableTooltip(false);
   }
 
   default_core(key: any): string | null {
-    return this.xgraph.getStyleCell(this.mxcell, key);
+    return this.xcell.getDefaultStyle(key);
   }
 
-  async apply_core(key: gf.TStyleColorKeys, value: any) {
+  apply_core(key: gf.TStyleColorKeys, value: any) {
     if (value === undefined) {
       value = null;
     }
-    this.xgraph.setColorAnimCell(this.mxcell, key, value);
+    this.xgraph.setAnimColorCell(this.xcell, key, value);
   }
 
-  async reset_core(key: gf.TStyleColorKeys, value: any) {
-    if (value === undefined) {
-      value = null;
-    }
-    this.xgraph.setColorAnimCell(this.mxcell, key, value);
+  reset_core(key: gf.TStyleColorKeys, value: any) {
+    // if (value === undefined) {
+    //   value = null;
+    // }
+    // this.xgraph.setColorAnimCell(this.xcell, key, value);
+    this.xcell.restoreStyle(key);
   }
 }
 
@@ -890,62 +1123,69 @@ class TooltipState extends GFState {
   init_core() {
     this.addValue('tooltip', false);
     this.tooltipHandler = undefined;
-    this.mxcell.GF_tooltipHandler = null;
+    // this.xcell.GF_tooltipHandler = null;
+    this.xcell.enableTooltip(false);
   }
 
-  async setTooltip(rule: Rule, metric: Metric, color: string, value: string) {
+  setTooltip(rule: Rule, metric: ObjectMetric, color: string, value: string, metadata: gf.TXCellMetadata) {
     let tpColor: string | null = null;
-    let label: string = rule.data.tooltipLabel;
+    let label: string = rule.tooltipLabel;
     if (this.tooltipHandler === null || this.tooltipHandler === undefined) {
-      this.tooltipHandler = new TooltipHandler(this.mxcell);
+      this.tooltipHandler = new TooltipHandler();
     }
-    if (label === null || label.length === 0) {
-      if (rule.data.metricType === 'serie') {
-        label = metric.getName();
+    if (rule.tooltip) {
+      if (label === null || label.length === 0) {
+        if (rule.metricType === 'serie') {
+          label = metric.getName();
+        }
+        if (rule.metricType === 'table') {
+          label = rule.metricColumn;
+        }
       }
-      if (rule.data.metricType === 'table') {
-        label = rule.data.column;
+      if (rule.tooltipColors) {
+        tpColor = color;
       }
-    }
-    if (rule.data.tooltipColors) {
-      tpColor = color;
-    }
-    // METRIC
-    const metricToolip = this.tooltipHandler
-      .addMetric()
-      .setLabel(label)
-      .setValue(value)
-      .setColor(tpColor)
-      .setDirection(rule.data.tpDirection);
-    // GRAPH
-    if (rule.data.tpGraph) {
-      const graph = metricToolip.addGraph(rule.data.tpGraphType);
-      graph
+      // METRIC
+      const metricToolip = this.tooltipHandler
+        .addMetric()
+        .setLabel(label)
+        .setValue(value)
         .setColor(tpColor)
-        .setColumn(rule.data.column)
-        .setMetric(metric)
-        .setSize(rule.data.tpGraphSize)
-        .setScaling(rule.data.tpGraphLow, rule.data.tpGraphHigh)
-        .setScale(rule.data.tpGraphScale);
+        .setDirection(rule.graphDirection);
+      // GRAPH
+      if (rule.tooltipForGraph) {
+        const graph = metricToolip.addGraph(rule.graphType);
+        graph
+          .setColor(tpColor)
+          .setColumn(rule.metricColumn)
+          .setMetric(metric)
+          .setSize(rule.graphSize)
+          .setScaling(rule.graphLow, rule.graphHigh)
+          .setScale(rule.graphScale);
+      }
+    }
+    // Metadata
+    if (rule.tooltipMetadata) {
+      this.tooltipHandler.addMetadata().setXCell(this.xcell);
     }
     // Date
     this.tooltipHandler.updateDate();
   }
 
-  apply(key?: string): this {
+  async apply(key?: string) {
     if (key !== undefined && key === 'tooltip') {
       if (this.isMatched(key) && this.getMatchValue(key) === true) {
         if (this.tooltipHandler != null && this.tooltipHandler.isChecked()) {
-          this.mxcell.GF_tooltipHandler = this.tooltipHandler;
+          // this.xcell.GF_tooltipHandler = this.tooltipHandler;
+          this.xcell.enableTooltip().setTooltipHandler(this.tooltipHandler);
         }
         super.apply(key);
       }
     } else {
-      this.keys.forEach(key => {
+      this.keys.forEach((key) => {
         this.apply(key);
       });
     }
-    return this;
   }
 
   prepare(): this {
@@ -956,14 +1196,14 @@ class TooltipState extends GFState {
 
   reset(key?: string): this {
     if (key !== undefined && key === 'tooltip') {
-      this.mxcell.GF_tooltipHandler = null;
-      if (this.tooltipHandler) {
-        this.tooltipHandler.destroy();
-      }
+      this.xcell.enableTooltip(false);
+      // if (this.tooltipHandler) {
+      //   this.tooltipHandler.destroy();
+      // }
       this.tooltipHandler = undefined;
       super.reset(key);
     } else {
-      this.keys.forEach(key => {
+      this.keys.forEach((key) => {
         this.reset(key);
       });
     }
@@ -991,14 +1231,15 @@ class IconState extends GFState {
     if (key !== undefined && key === 'icon') {
       if (this.isMatched(key) && this.getMatchValue(key) === true) {
         if (!this.isChanged(key)) {
-          this.xgraph.addOverlay(`WARNING/ERROR`, this.mxcell);
+          // this.xgraph.addOverlay(`WARNING/ERROR`, this.xcell);
+          this.xcell.addOverlay(`WARNING/ERROR`);
         }
         // super.apply(key);
       } else if (this.isChanged(key)) {
         this.reset_core(key);
       }
     } else {
-      this.keys.forEach(key => {
+      this.keys.forEach((key) => {
         this.apply_core(key);
       });
     }
@@ -1007,10 +1248,11 @@ class IconState extends GFState {
 
   reset_core(key?: string): this {
     if (key !== undefined && key === 'icon') {
-      this.xgraph.removeOverlay(this.mxcell);
+      // this.xgraph.removeOverlay(this.xcell);
       // super.reset(key);
+      this.xcell.removeOverlay();
     } else {
-      this.keys.forEach(key => {
+      this.keys.forEach((key) => {
         this.reset_core(key);
       });
     }

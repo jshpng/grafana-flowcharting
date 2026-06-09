@@ -1,10 +1,31 @@
-//import moment from 'moment';
-import grafana from 'grafana_func';
-import { State } from './state_class';
-import _ from 'lodash';
-import { Metric } from 'metric_class';
-import { $GF } from 'globals_class';
-import chroma from 'chroma-js';
+import grafana from './grafana_func';
+import { State } from 'state_class';
+import { isFinite as _isFinite, isArray as _isArray, escape as _escape } from 'lodash';
+import { ObjectMetric } from 'metric_class';
+import { $GF, GFLog } from 'globals_class';
+import { NumberTH, StringTH, ObjectTH, ObjectTHData, DateTH } from 'threshold_class';
+import {
+  EventMap,
+  ShapeMap,
+  TextMap,
+  LinkMap,
+  ValueMap,
+  RangeMap,
+  ObjectMap,
+  DataMap,
+  ShapeMapArray,
+} from 'mapping_class';
+import { GFEvents } from 'flowcharting_base';
+
+// Debug
+const DEBUG = false;
+const _log = (...args: any) => {
+  DEBUG && console.log(...args);
+};
+
+// Signal definition
+const ruleSignalsArray = ['rule_initalized', 'rule_updated', 'rule_changed', 'rule_freed'] as const;
+type RuleSignals = typeof ruleSignalsArray[number];
 
 /**
  * Rule definition
@@ -13,103 +34,516 @@ import chroma from 'chroma-js';
  * @class Rule
  */
 export class Rule {
+  $gf: $GF;
   data: gf.TIRuleData;
-  shapeMaps: ShapeMap[] = [];
-  textMaps: TextMap[] = [];
-  linkMaps: LinkMap[] = [];
-  eventMaps: EventMap[] = [];
+  initialized = false;
+  metrics: Map<string, ObjectMetric> = new Map();
+  mapsObj: gf.TRuleMaps = {
+    shapes: [],
+    texts: [],
+    links: [],
+    events: [],
+  };
   valueMaps: ValueMap[] = [];
   rangeMaps: RangeMap[] = [];
-  id: string;
+  numberTH: NumberTH[] = [];
+  stringTH: StringTH[] = [];
+  dateTH: DateTH[] = [];
+  FE_metricName: string | undefined;
+  uid: string;
   removeClick = 2;
-  states: Map<string, State>;
-  highestLevel: number = -1;
-  highestColor: string = '';
-  highestFormattedValue: string = '';
+  states: Map<string, State> = new Map();
+  shapeStates: Map<string, State> = new Map();
+  textStates: Map<string, State> = new Map();
+  linkStates: Map<string, State> = new Map();
+  eventStates: Map<string, State> = new Map();
+  highestLevel = -1;
+  highestColor = '';
+  highestFormattedValue = '';
   highestValue: any = undefined;
-  execTimes: number = 0;
+  execTimes = 0;
+  events: GFEvents<RuleSignals> = GFEvents.create(ruleSignalsArray);
 
   /**
    * Creates an instance of Rule.
    * @param {string} pattern
-   * @param {TIRuleData} data
+   * @param {TIRuleData} newData
    * @memberof Rule
    */
-  constructor(pattern: string, data: gf.TIRuleData) {
-    this.data = data;
+  constructor($gf: $GF, pattern: string, newData: gf.TIRuleData, oldData?: any) {
+    this.$gf = $gf;
+    this.uid = $GF.genUid(this.constructor.name);
+    this.data = newData;
     this.data.pattern = pattern;
-    this.id = $GF.utils.uniqueID();
-    this.states = new Map();
+    if (oldData) {
+      this._convert(oldData);
+    }
+    this.init();
+    //TODO : needed ?
+    this.change();
+  }
+  //############################################################################
+  //### INIT/UPDATE/CHANGE/FREE
+  //############################################################################
+
+  update() {
+    this.initCycle();
+    this.events.emit('rule_updated', this);
+    return this;
   }
 
-  /**
-   * Get default data
-   *
-   * @static
-   * @returns {gf.TIRuleData}
-   * @memberof Rule
-   */
-  static getDefaultData(): gf.TIRuleData {
-    return {
-      order: 1,
-      pattern: '.*',
-      unit: 'short',
-      type: 'number',
-      metricType: 'serie',
-      alias: 'myRule',
-      refId: 'A',
-      column: 'Time',
-      hidden: false,
-      aggregation: 'current',
-      decimals: 2,
-      colors: ['rgba(245, 54, 54, 0.9)', 'rgba(237, 129, 40, 0.89)', 'rgba(50, 172, 45, 0.97)'],
-      reduce: true,
-      dateFormat: 'YYYY-MM-DD HH:mm:ss',
-      thresholds: [50, 80],
-      stringThresholds: ['/.*/', '/.*/'],
-      invert: false,
-      gradient: false,
-      overlayIcon: false,
-      tooltip: false,
-      tooltipLabel: '',
-      tooltipColors: false,
-      tooltipOn: 'a',
-      tpDirection: 'v',
-      tpGraph: false,
-      tpGraphSize: '100%',
-      tpGraphType: 'line',
-      tpGraphLow: null,
-      tpGraphHigh: null,
-      tpGraphScale: 'linear',
-      shapeProp: 'id',
-      shapeRegEx: true,
-      shapeData: [],
-      textProp: 'id',
-      textRegEx: true,
-      textData: [],
-      linkProp: 'id',
-      linkRegEx: true,
-      linkData: [],
-      eventProp: 'id',
-      eventRegEx: false,
-      eventData: [],
-      mappingType: 1,
-      valueData: [],
-      rangeData: [],
-      sanitize: false,
-    };
+  init() {
+    this._eventsConnect();
+    this.events.emit('rule_initalized', this);
+    return this;
   }
 
-  /**
-   * return data of rule
-   *
-   * @returns {data}
-   * @memberof Rule
-   */
-  getData(): gf.TIRuleData {
-    return this.data;
+  private _eventsConnect() {
+    this.$gf?.metricHandler?.events.connect('metric_created', this, this._on_metricHandler_metric_created.bind(this));
+    this.$gf?.metricHandler?.events.connect('metric_deleted', this, this._on_metricHandler_metric_deleted.bind(this));
+    return this;
   }
 
+  private _eventsDisconnect() {
+    this.$gf?.metricHandler?.events.connect('metric_created', this, this._on_metricHandler_metric_created.bind(this));
+    this.$gf?.metricHandler?.events.connect('metric_deleted', this, this._on_metricHandler_metric_deleted.bind(this));
+    this.getThresholds().map(async (th) => {
+      th.events.disconnect('threshold_changed', this);
+    });
+    return this;
+  }
+
+  change() {
+    this.events.emit('rule_changed', this);
+    return this;
+  }
+
+  async free() {
+    await this.events.emit('rule_freed', this);
+    this._eventsDisconnect();
+    this.events.clear();
+    return this;
+  }
+
+  clear(): this {
+    this.shapeStates.clear();
+    this.textStates.clear();
+    this.linkStates.clear();
+    return this;
+  }
+
+  //############################################################################
+  //### ACCESSORS
+  //############################################################################
+  set reduce(v: boolean) {
+    if (this.data.reduce !== v) {
+      this.data.reduce = v;
+    }
+  }
+  get reduce() {
+    return this.data.reduce;
+  }
+
+  // NAME
+  set name(v: string) {
+    if (!v || v.length === 0 || v === this.data.alias) {
+      return;
+    }
+    const exist = this.$gf.rulesHandler?.getRule(v);
+    if (exist) {
+      this.$gf.notify(`Rule with name ${v} already exit`, 'error');
+    } else {
+      this.data.alias = v;
+    }
+  }
+  get name() {
+    return this.data.alias;
+  }
+
+  //METRIC
+  set metric(v: string) {
+    if (!v && v.length === 0) {
+      return;
+    }
+    const m = v.split('/');
+    const length = m.length;
+    if (this.$gf.metricHandler?.isMultipleType()) {
+      if (length === 3) {
+        if (m[0] === 'Tables') {
+          this.data.metricType = 'table';
+          this.data.refId = m[1];
+          this.data.column = m[2];
+        } else {
+          this.$gf.notify('Invalid name metric : ' + v, 'error');
+          return;
+        }
+      } else if (length === 2) {
+        if (m[0] === 'Series') {
+          this.data.metricType = 'serie';
+          this.data.pattern = m[1];
+        } else {
+          this.$gf.notify('Invalid name metric : ' + v, 'error');
+          return;
+        }
+      } else {
+        this.$gf.notify('Invalid name metric : ' + v, 'error');
+        return;
+      }
+    } else if (this.$gf.metricHandler?.isTypeOf('serie')) {
+      this.data.metricType = 'serie';
+      this.data.pattern = m[0];
+    } else if (this.$gf.metricHandler?.isTypeOf('table')) {
+      this.data.metricType = 'table';
+      this.data.refId = m[0];
+      this.data.column = m[1];
+    } else {
+      this.$gf.notify('Invalid name metric : ' + v, 'error');
+      return;
+    }
+    this.change();
+  }
+  get metric() {
+    let result = '';
+    if (this.$gf.metricHandler?.isMultipleType()) {
+      if (this.data.metricType === 'serie') {
+        result += 'Series/' + this.data.pattern;
+      } else {
+        result += 'Tables/' + this.data.refId + '/' + this.data.column;
+      }
+    } else {
+      if (this.$gf.metricHandler?.isTypeOf('serie')) {
+        result = this.data.pattern;
+      } else {
+        result = this.data.refId + '/' + this.data.column;
+      }
+    }
+    return result;
+  }
+
+  //METRIC TYPE
+  set metricType(v: gf.TMetricTypeKeys) {
+    this.data.metricType = v;
+  }
+  get metricType() {
+    return this.data.metricType;
+  }
+
+  //METRIC PATTERN
+  set metricPattern(v: string) {
+    if (!v || v.length === 0) {
+      return;
+    }
+    if (this.metricType === 'serie') {
+      if (this.data.pattern !== v) {
+        this.data.pattern = v;
+        this.change();
+      }
+    }
+    if (this.metricType === 'table') {
+    }
+  }
+  get metricPattern() {
+    return this.data.pattern;
+  }
+
+  //METRIC TABLE
+  set metricTable(v: string) {
+    if (!v || v.length === 0 || this.data.refId === v) {
+      return;
+    }
+    this.data.refId = v;
+    this.change();
+  }
+  get metricTable() {
+    return this.data.refId;
+  }
+
+  //METRIC COLUMN
+  get metricColumn(): string {
+    return this.data.column;
+  }
+  set metricColumn(v: string) {
+    if (!v && v.length === 0 && this.data.column === v) {
+      return;
+    }
+    this.data.column = v;
+    this.change();
+  }
+
+  //HIDDEN
+  set hidden(v: boolean) {
+    if (this.data.hidden !== v) {
+      this.data.hidden = v;
+      this.change();
+    }
+  }
+  get hidden() {
+    return this.data.hidden;
+  }
+
+  // ENABLE TOOLTIP
+  set tooltip(v: boolean) {
+    if (this.data.tooltip !== v) {
+      this.data.tooltip = v;
+      this.change();
+    }
+  }
+  get tooltip(): boolean {
+    return this.data.tooltip;
+  }
+  // DISPLAY LABEL IN TOOLTIP
+  set tooltipLabel(v: string) {
+    if (this.data.tooltipLabel !== v) {
+      this.data.tooltipLabel = v;
+      this.change();
+    }
+  }
+  get tooltipLabel(): string {
+    return this.data.tooltipLabel;
+  }
+  // ENABLE TOOLTIP GRAPH
+  set tooltipOn(v: gf.TTooltipOnKeys) {
+    if (!v || v.length === 0 || this.data.tooltipOn !== v) {
+      this.data.tooltipOn = v;
+      this.change();
+    }
+  }
+  get tooltipOn(): gf.TTooltipOnKeys {
+    return this.data.tooltipOn;
+  }
+  // DISPLAY METADATA IN TOOLTIP
+  set tooltipMetadata(v: boolean) {
+    if (v !== this.data.tpMetadata) {
+      this.data.tpMetadata = v;
+      this.change();
+    }
+  }
+  get tooltipMetadata(): boolean {
+    return this.data.tpMetadata;
+  }
+  // COLORS TOOLTIP WITH COLOR
+  set tooltipColors(v: boolean) {
+    if (v !== this.data.tooltipColors) {
+      this.data.tooltipColors = v;
+      this.change();
+    }
+  }
+  get tooltipColors(): boolean {
+    return this.data.tooltipColors;
+  }
+
+  //GRAPH TYPE
+  set tooltipForGraph(value: boolean) {
+    if (this.data.tpGraph !== value) {
+      this.data.tpGraph = value;
+      this.change();
+    }
+  }
+  get tooltipForGraph() {
+    return this.data.tpGraph;
+  }
+  set graphDirection(v: gf.TDirectionKeys) {
+    if (!v || v.length === 0 || this.data.tpDirection !== v) {
+      this.data.tpDirection = v;
+      this.change();
+    }
+  }
+  get graphDirection(): gf.TDirectionKeys {
+    return this.data.tpDirection;
+  }
+
+  //graphtype getter setter
+  set graphType(v: gf.TGraphTypeKeys) {
+    if (!v || v.length === 0 || this.data.tpGraphType !== v) {
+      this.data.tpGraphType = v;
+      this.change();
+    }
+  }
+  get graphType(): gf.TGraphTypeKeys {
+    return this.data.tpGraphType
+  }
+
+  //graphSize getter setter
+  set graphSize(v: gf.TGraphSizeKeys) {
+    if (!v || v.length === 0 || this.data.tpGraphSize !== v) {
+      this.data.tpGraphSize = v;
+      this.change();
+    }
+  }
+  get graphSize(): gf.TGraphSizeKeys {
+    return this.data.tpGraphSize;
+  }
+  //graphLow getter setter
+  set graphLow(v: number|null) {
+    if(v !== this.data.tpGraphLow){
+      this.data.tpGraphLow = v;
+      this.change();
+    }
+  }
+  get graphLow(): number|null {
+    return this.data.tpGraphLow;
+  }
+  //graphHigh getter setter
+  set graphHigh(v: number|null) {
+    if(v !== this.data.tpGraphHigh){
+      this.data.tpGraphHigh = v;
+      this.change();
+    }
+  }
+  get graphHigh(): number|null {
+    return this.data.tpGraphHigh;
+  }
+
+  //graphScale getter setter
+  set graphScale(v: gf.TGraphScaleKeys) {
+    if (!v || v.length === 0 || this.data.tpGraphScale !== v) {
+      this.data.tpGraphScale = v;
+      this.change();
+    }
+  }
+  get graphScale(): gf.TGraphScaleKeys {
+    return this.data.tpGraphScale;
+  }
+
+
+  //AGGREGATION
+  set aggregation(v: gf.TAggregationKeys) {
+    if (!v || this.data.aggregation === v) {
+      return;
+    }
+    this.data.aggregation = v;
+    this.change();
+  }
+  get aggregation(): gf.TAggregationKeys {
+    return this.data.aggregation;
+  }
+
+  // DATA TYPE (number, string or date)
+  set dataType(v: gf.TValueTypeKeys) {
+    if (!v || this.data.type === v) {
+      return;
+    }
+    this.data.type = v;
+    this.change();
+  }
+  get dataType(): gf.TValueTypeKeys {
+    return this.data.type;
+  }
+
+  // DATA UNIT
+  set dataUnit(v: string) {
+    if (!v || v.length === 0 || this.data.type === v) {
+      return;
+    }
+    this.data.unit = v;
+    this.change();
+  }
+  get dataUnit(): string {
+    return this.data.unit;
+  }
+
+  // DATA DECIMALS
+  set dataDecimals(v: number) {
+    if (!v) {
+      v = 0;
+    }
+    if (v === this.data.decimals) {
+      return;
+    }
+    this.data.decimals = v;
+    this.change();
+  }
+  get dataDecimals(): number {
+    return this.data.decimals;
+  }
+
+  //DATE FORMAT
+  set value(v: gf.TDateFormatKeys) {
+    if (!v || v.length === 0 || this.data.dateFormat === v) {
+      return;
+    }
+    this.data.dateFormat = v;
+    this.change();
+  }
+  get dateFormat(): gf.TDateFormatKeys {
+    return this.data.dateFormat;
+  }
+
+  //SANITIZE
+  set sanitize(v: boolean) {
+    if (!v || this.data.sanitize === v) {
+      return;
+    }
+    this.data.sanitize = v;
+  }
+  get sanitize() {
+    return this.data.sanitize;
+  }
+
+  //getter setter mappingType
+  set mappingType(v: number) {
+    if(v !== this.data.mappingType) {
+      this.data.mappingType = v;
+      this.change();
+    }
+
+  }
+  get mappingType() {
+    return this.data.mappingType;
+  }
+
+  //THRESHOLDS
+  //Getter setter invert
+  set invert(v: boolean) {
+    if(v !== this.data.invert) {
+      this.data.invert = v;
+      this.invertThesholdsColors()
+    }
+  }
+  get invert() {
+    return this.data.invert;
+  }
+
+  //Gradient
+  set gradient(v: boolean) {
+    if(v !== this.data.gradient) {
+      this.data.gradient = v;
+      this.change();
+    }
+  }
+  get gradient() {
+    return this.data.gradient;
+  }
+
+  //invertIcon
+  set overlayIcon(v: boolean) {
+    if(v !== this.data.overlayIcon) {
+      this.data.overlayIcon = v;
+      this.change();
+    }
+  }
+  get overlayIcon() {
+    return this.data.overlayIcon;
+  }
+
+
+  // PRESERVE HTML FOMAT
+  //TODO : Why does not exist
+  // set preserveFormat(v: boolean) {
+  //   if (!v || this.data.preserveFormat === v) {
+  //     return;
+  //   }
+  //   this.data.preserveFormat = v;
+  // }
+  // get preserveFormat() {
+  //   return this.data.preserveFormat
+  // }
+
+  // MAPPING OPTIONS
+
+  //############################################################################
+  //### CONVERT/MIGRATION
+  //############################################################################
   /**
    * import data in rule
    *
@@ -117,8 +551,7 @@ export class Rule {
    * @param {data} obj
    * @memberof Rule
    */
-  import(obj: any): this {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'import()');
+  private _convert(obj: any): this {
     if (!!obj.unit) {
       this.data.unit = obj.unit;
     }
@@ -143,9 +576,11 @@ export class Rule {
     if (!!obj.decimals || obj.decimals === 0) {
       this.data.decimals = obj.decimals;
     }
-    if (!!obj.colors) {
-      this.data.colors = obj.colors.slice(0);
-    }
+
+    // Move to bellow since 0.9.1
+    // if (!!obj.colors) {
+    //   this.data.colors = obj.colors.slice(0);
+    // }
     if (!!this.data.reduce) {
       this.data.reduce = true;
     }
@@ -200,32 +635,163 @@ export class Rule {
     if (!!obj.pattern) {
       this.data.pattern = obj.pattern;
     }
+
+    if (!!obj.dateColumn) {
+      this.data.dateColumn = obj.dateColumn;
+    }
+
     if (!!obj.dateFormat) {
       this.data.dateFormat = obj.dateFormat;
     }
-    if (!!obj.thresholds) {
-      this.data.thresholds = obj.thresholds.map((x: any) => {
-        let value = x;
-        if (typeof value === 'string') {
-          value = parseFloat(value);
+    // TODO : Find best method to connect to events
+    /******* BEGIN THRESHOLD NUMBER **********/
+    this.data.numberTHData = [];
+    this.numberTH = [];
+    if (!!obj.thresholds && !!obj.colors) {
+      let i = 0;
+      let j = 0;
+      obj.colors.forEach((cl: string | undefined) => {
+        if (i === 0) {
+          this._addNumberThreshold(i++, cl).events.connect(
+            'threshold_changed',
+            this,
+            this._on_TH_threshold_changed.bind(this)
+          );
+          // this.addThreshold(i++, cl)
+        } else {
+          let th = obj.thresholds[j++];
+          if (typeof th === 'string' && th.length > 0) {
+            th = parseFloat(th);
+          }
+          this._addNumberThreshold(i++, cl, th).events.connect(
+            'threshold_changed',
+            this,
+            this._on_TH_threshold_changed.bind(this)
+          );
+          // this.addThreshold(i++,cl,th)
         }
-        return value;
       });
-      // this.data.thresholds = obj.thresholds.slice(0);
+    } else {
+      if (!!obj.numberTHData) {
+        let th: gf.TTHNumberData[] = obj.numberTHData;
+        if (th !== undefined && th != null && th.length > 0) {
+          th.forEach((thdata: gf.TTHNumberData) => {
+            this._addNumberThreshold()
+              .import(thdata)
+              .events.connect('threshold_changed', this, this._on_TH_threshold_changed.bind(this));
+            // this.addThreshold().import(thdata);
+          });
+        }
+      }
     }
+    // }
+    if (this.numberTH.length === 0) {
+      this._addNumberThreshold(0, 'rgba(245, 54, 54, 0.9)', 0).events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+      this._addNumberThreshold(1, 'rgba(237, 129, 40, 0.89)', 50).events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+      this._addNumberThreshold(2, 'rgba(50, 172, 45, 0.97)', 80).events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+    }
+    /******* END THRESHOLD NUMBER **********/
 
+    /******* BEGIN THRESHOLD STRING **********/
+    let stringTH: any = [];
+    this.data.stringTHData = [];
+    this.stringTH = [];
     if (!!obj.stringThresholds) {
-      this.data.stringThresholds = obj.stringThresholds.slice(0);
+      stringTH = obj.stringThresholds.slice(0);
     }
-
     if (!!obj.stringWarning) {
-      //this.data.stringWarning = obj.stringWarning;
-      this.data.stringThresholds[1] = obj.stringWarning;
+      stringTH[1] = obj.stringWarning;
     }
     if (!!obj.stringCritical) {
-      //this.data.stringCritical = obj.stringCritical;
-      this.data.stringThresholds[0] = obj.stringCritical;
+      stringTH[0] = obj.stringCritical;
     }
+    // if (this.data.type === 'string') {
+    if (!!stringTH && obj.colors) {
+      let i = 0;
+      let j = 0;
+      obj.colors.forEach((cl: string | undefined) => {
+        if (i === 0) {
+          this._addStringThreshold(i++, cl).events.connect(
+            'threshold_changed',
+            this,
+            this._on_TH_threshold_changed.bind(this)
+          );
+        } else {
+          let th = stringTH[j++];
+          if (typeof th === 'number') {
+            th = th.toString();
+          }
+          this._addStringThreshold(i++, cl, th).events.connect(
+            'threshold_changed',
+            this,
+            this._on_TH_threshold_changed.bind(this)
+          );
+        }
+      });
+    } else {
+      if (obj.stringTHData) {
+        let th: gf.TTHStringData[] = obj.stringTHData;
+        if (th !== undefined && th != null && th.length > 0) {
+          th.forEach((thdata: gf.TTHStringData) => {
+            this._addStringThreshold()
+              .import(thdata)
+              .events.connect('threshold_changed', this, this._on_TH_threshold_changed.bind(this));
+          });
+        }
+      }
+    }
+    // }
+
+    if (this.stringTH.length === 0) {
+      this._addStringThreshold(0, 'rgba(245, 54, 54, 0.9)', '/.*/').events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+      this._addStringThreshold(1, 'rgba(237, 129, 40, 0.89)', '/.*warning.*/').events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+      this._addStringThreshold(2, 'rgba(50, 172, 45, 0.97)', '/.*(success|ok).*/').events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+    }
+    /******* END THRESHOLD STRING **********/
+
+    /******* BEGIN THRESHOLD DATE **********/
+    if (this.dateTH.length === 0) {
+      this._addDateThreshold(0, 'rgba(245, 54, 54, 0.9)', '0d').events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+      this._addDateThreshold(1, 'rgba(237, 129, 40, 0.89)', '-1d').events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+      this._addDateThreshold(2, 'rgba(50, 172, 45, 0.97)', '-1w').events.connect(
+        'threshold_changed',
+        this,
+        this._on_TH_threshold_changed.bind(this)
+      );
+    }
+    /******* END THRESHOLD DATE **********/
 
     if (!!obj.invert || obj.invert === false) {
       this.data.invert = obj.invert;
@@ -253,6 +819,9 @@ export class Rule {
     if (!!obj.tpDirection) {
       this.data.tpDirection = obj.tpDirection;
     }
+    if (!!obj.tpMetadata) {
+      this.data.tpMetadata = obj.tpMetadata;
+    }
     if (!!obj.tpGraph || this.data.tpGraph === false) {
       this.data.tpGraph = obj.tpGraph;
     }
@@ -274,21 +843,39 @@ export class Rule {
     let maps: any = [];
 
     // SHAPES
+    // <= 0.9.0
     if (!!obj.shapeProp) {
-      this.data.shapeProp = obj.shapeProp;
+      this.data.mapsDat.shapes.options.identByProp = obj.shapeProp;
     }
     if (!!obj.shapeRegEx || obj.shapeRegEx === false) {
-      this.data.shapeRegEx = obj.shapeRegEx;
+      this.data.mapsDat.shapes.options.enableRegEx = obj.shapeRegEx;
     }
 
-    this.data.shapeData = [];
+    // 1.0.0
+    if (!!obj.mapsDat) {
+      if (!!obj.mapsDat.shapes) {
+        this.data.mapsDat.shapes.options.identByProp =
+          obj.mapsDat.shapes.options.identByProp !== undefined
+            ? obj.mapsDat.shapes.options.identByProp
+            : this.data.mapsDat.shapes.options.identByProp;
+        this.data.mapsDat.shapes.options.enableRegEx = obj.mapsDat.shapes.options.enableRegEx;
+        this.data.mapsDat.shapes.options.metadata = obj.mapsDat.shapes.options.metadata;
+      }
+    }
 
-    // For 0.2.0
     maps = [];
-    if (obj.shapeMaps !== undefined && obj.shapeMaps !== null && obj.shapeMaps.length > 0) {
+    this.data.mapsDat.shapes.dataList = [];
+    if (obj.shapeMaps !== undefined && obj.shapeMaps !== null) {
+      // For 0.2.0
       maps = obj.shapeMaps;
     } else {
-      maps = obj.shapeData;
+      // < 0.9.0
+      if (obj.shapeData !== undefined && obj.shapeData !== null) {
+        maps = obj.shapeData;
+      } else {
+        // 1.0.0
+        maps = obj.mapsDat.shapes.dataList;
+      }
     }
 
     if (maps !== undefined && maps !== null && maps.length > 0) {
@@ -302,22 +889,42 @@ export class Rule {
         if (!!colorOn) {
           shapeData.colorOn = colorOn;
         }
-        this.addShapeMap('').import(shapeData);
+        this.addShapeMap().import(shapeData);
       });
     }
 
     // TEXT
-    this.data.textProp = obj.textProp || 'id';
-    if (!!obj.textRegEx || obj.textRegEx === false) {
-      this.data.textRegEx = obj.textRegEx;
+    if (!!obj.textProp) {
+      this.data.mapsDat.texts.options.identByProp = obj.textProp;
     }
-    this.data.textData = [];
-    // For 0.2.0
+
+    if (!!obj.textRegEx || obj.textRegEx === false) {
+      this.data.mapsDat.texts.options.enableRegEx = obj.textRegEx;
+    }
+
+    if (!!obj.mapsDat) {
+      if (!!obj.mapsDat.texts) {
+        this.data.mapsDat.texts.options.identByProp =
+          obj.mapsDat.texts.options.identByProp !== undefined
+            ? obj.mapsDat.texts.options.identByProp
+            : this.data.mapsDat.texts.options.identByProp;
+        this.data.mapsDat.texts.options.enableRegEx = obj.mapsDat.texts.options.enableRegEx;
+        this.data.mapsDat.texts.options.metadata = obj.mapsDat.texts.options.metadata;
+      }
+    }
+
     maps = [];
-    if (obj.shapeMaps !== undefined && obj.shapeMaps !== null && obj.shapeMaps.length > 0) {
+    this.data.mapsDat.texts.dataList = [];
+    if (obj.textMaps !== undefined && obj.textMaps !== null) {
+      // For 0.2.0
       maps = obj.textMaps;
     } else {
-      maps = obj.textData;
+      // 0.9.1
+      if (obj.textData !== undefined && obj.textData !== null) {
+        maps = obj.textData;
+      } else {
+        maps = obj.mapsDat.texts.dataList;
+      }
     }
 
     if (maps !== undefined && maps != null && maps.length > 0) {
@@ -333,18 +940,46 @@ export class Rule {
           textData.textOn = textOn;
         }
 
-        this.addTextMap('').import(textData);
+        this.addTextMap().import(textData);
       });
     }
 
     // LINK
-    this.data.linkProp = obj.linkProp || 'id';
-    if (!!obj.linkRegEx || obj.linkRegEx === false) {
-      this.data.linkRegEx = obj.linkRegEx;
+    if (!!obj.linkProp) {
+      this.data.mapsDat.links.options.identByProp = obj.linkProp;
     }
-    this.data.linkData = [];
-    if (obj.linkData !== undefined && obj.linkData != null && obj.linkData.length > 0) {
-      obj.linkData.forEach((linkData: gf.TlinkMapData) => {
+
+    if (!!obj.linkRegEx || obj.linkRegEx === false) {
+      this.data.mapsDat.links.options.enableRegEx = obj.linkRegEx;
+    }
+
+    if (!!obj.mapsDat) {
+      if (!!obj.mapsDat.links) {
+        this.data.mapsDat.links.options.identByProp =
+          obj.mapsDat.links.options.identByProp !== undefined
+            ? obj.mapsDat.links.options.identByProp
+            : this.data.mapsDat.links.options.identByProp;
+        this.data.mapsDat.links.options.enableRegEx = obj.mapsDat.links.options.enableRegEx;
+        this.data.mapsDat.links.options.metadata = obj.mapsDat.links.options.metadata;
+      }
+    }
+
+    this.data.mapsDat.links.dataList = [];
+    maps = [];
+    if (obj.linkMaps !== undefined && obj.linkMaps !== null) {
+      // For 0.2.0
+      maps = obj.linkMaps;
+    } else {
+      // 0.9.1
+      if (obj.linkData !== undefined && obj.linkData !== null) {
+        maps = obj.linkData;
+      } else {
+        maps = obj.mapsDat.links.dataList;
+      }
+    }
+
+    if (maps.length > 0) {
+      maps.forEach((linkData: gf.TlinkMapData) => {
         // 0.7.0
         if (!!linkUrl && link) {
           linkData.linkUrl = linkUrl;
@@ -355,20 +990,46 @@ export class Rule {
         if (!!linkOn) {
           linkData.linkOn = linkOn;
         }
-        this.addLinkMap('').import(linkData);
+        this.addLinkMap().import(linkData);
       });
     }
 
     // EVENT
-    this.data.eventProp = obj.eventProp || 'id';
-    if (!!obj.eventRegEx || obj.eventRegEx === false) {
-      this.data.eventRegEx = obj.eventRegEx;
+    // <= 0.9.0
+    if (!!obj.eventProp) {
+      this.data.mapsDat.events.options.identByProp = obj.eventProp;
     }
-    this.data.eventData = [];
-    if (obj.eventData !== undefined && obj.eventData != null && obj.eventData.length > 0) {
-      obj.eventData.forEach((eventData: gf.TEventMapData) => {
-        // 0.7.0
-        this.addEventMap('').import(eventData);
+    if (!!obj.eventRegEx || obj.eventRegEx === false) {
+      this.data.mapsDat.events.options.enableRegEx = obj.eventRegEx;
+    }
+
+    // 1.0.0
+    if (!!obj.mapsDat) {
+      if (!!obj.mapsDat.events) {
+        this.data.mapsDat.events.options.identByProp =
+          obj.mapsDat.events.options.identByProp !== undefined
+            ? obj.mapsDat.events.options.identByProp
+            : this.data.mapsDat.events.options.identByProp;
+        this.data.mapsDat.events.options.enableRegEx = obj.mapsDat.events.options.enableRegEx;
+        this.data.mapsDat.events.options.metadata = obj.mapsDat.events.options.metadata;
+      }
+    }
+
+    this.data.mapsDat.events.dataList = [];
+    maps = [];
+    if (obj.eventData !== undefined && obj.eventData != null) {
+      maps = obj.eventData;
+    }
+    if (obj.eventsMap !== undefined && obj.eventsMap !== null) {
+      maps = obj.eventsMap.dataList;
+    }
+    if (obj.mapsDat && obj.mapsDat.events && obj.mapsDat.events.dataList) {
+      maps = obj.mapsDat.events.dataList;
+    }
+
+    if (maps !== undefined && maps != null && maps.length > 0) {
+      maps.forEach((eventData: gf.TEventMapData) => {
+        this.addEventMap().import(eventData);
       });
     }
 
@@ -379,23 +1040,118 @@ export class Rule {
     if (obj.valueData !== undefined && obj.valueData != null && obj.valueData.length > 0) {
       obj.valueData.forEach((valueData: gf.TValueMapData) => {
         this.addValueMap('value', 'text').import(valueData);
+        this.change();
       });
     }
 
     // RANGE
     this.data.rangeData = [];
     if (obj.rangeData !== undefined && obj.rangeData != null && obj.rangeData.length > 0) {
-      obj.rangeData.forEach(rangeData => {
+      obj.rangeData.forEach((rangeData: any) => {
         this.addRangeMap('from', 'to', 'text').import(rangeData);
+        this.change();
       });
     }
     this.data.sanitize = obj.sanitize || false;
-    trc.after();
+    this.data.newRule = false;
     return this;
   }
 
-  clear(): this {
-    return this;
+
+  //############################################################################
+  //### LOGIC
+  //############################################################################
+
+  getMetrics(): Map<string, ObjectMetric> {
+    return this.metrics;
+  }
+
+  /**
+   * Get default data
+   *
+   * @static
+   * @returns {gf.TIRuleData}
+   * @memberof Rule
+   */
+  static getDefaultData(): gf.TIRuleData {
+    return {
+      order: 1,
+      pattern: '.*',
+      unit: 'short',
+      type: 'number',
+      metricType: 'serie',
+      alias: 'myRule',
+      refId: 'A',
+      column: 'Time',
+      hidden: false,
+      aggregation: 'current',
+      decimals: 2,
+      // colors: ['rgba(245, 54, 54, 0.9)', 'rgba(237, 129, 40, 0.89)', 'rgba(50, 172, 45, 0.97)'],
+      reduce: true,
+      dateColumn: 'Time',
+      dateFormat: 'YYYY-MM-DD HH:mm:ss',
+      // thresholds: [50, 80],
+      // stringThresholds: ['/.*/', '/.*/'],
+      numberTHData: [],
+      stringTHData: [],
+      dateTHData: [],
+      invert: false,
+      gradient: false,
+      overlayIcon: false,
+      tooltip: false,
+      tooltipLabel: '',
+      tooltipColors: false,
+      tooltipOn: 'a',
+      tpDirection: 'v',
+      tpMetadata: false,
+      tpGraph: false,
+      tpGraphSize: '100%',
+      tpGraphType: 'line',
+      tpGraphLow: null,
+      tpGraphHigh: null,
+      tpGraphScale: 'linear',
+      mapsDat: {
+        shapes: {
+          options: Rule.getDefaultMapOptions(),
+          dataList: [],
+        },
+        texts: {
+          options: Rule.getDefaultMapOptions(),
+          dataList: [],
+        },
+        links: {
+          options: Rule.getDefaultMapOptions(),
+          dataList: [],
+        },
+        events: {
+          options: Rule.getDefaultMapOptions(),
+          dataList: [],
+        },
+      },
+      mappingType: 1,
+      valueData: [],
+      rangeData: [],
+      sanitize: false,
+      newRule: true,
+    };
+  }
+
+  static getDefaultMapOptions(): gf.TRuleMapOptions {
+    return {
+      identByProp: 'id',
+      metadata: '',
+      enableRegEx: true,
+    };
+  }
+
+  /**
+   * return data of rule
+   *
+   * @returns {data}
+   * @memberof Rule
+   */
+  getData(): gf.TIRuleData {
+    return this.data;
   }
 
   /**
@@ -404,8 +1160,24 @@ export class Rule {
    * @returns
    * @memberof Rule
    */
-  getId(): string {
-    return this.id;
+  // .id: string {
+  //   return this.id;
+  // }
+
+  /**
+   * Highlight Cells in rule (mapping color text and link)
+   *
+   * @memberof Rule
+   */
+  async highlightXCells() {
+    if (this.states) {
+      return Promise.all(
+        Array.from(this.states.values()).map(async (state: State) => {
+          state.highlightCell();
+        })
+      );
+    }
+    return;
   }
 
   /**
@@ -413,25 +1185,26 @@ export class Rule {
    *
    * @memberof Rule
    */
-  highlightCells() {
+  async unhighlightXCells() {
     if (this.states) {
-      this.states.forEach(state => {
-        state.highlightCell();
-      });
+      return Promise.all(
+        Array.from(this.states.values()).map(async (state: State) => {
+          state.unhighlightCell();
+        })
+      );
     }
+    return;
   }
 
-  /**
-   * Highlight Cells in rule (mapping color text and link)
-   *
-   * @memberof Rule
-   */
-  unhighlightCells() {
-    if (this.states) {
-      this.states.forEach(state => {
-        state.unhighlightCell();
+  enableMapping() {
+    const cbm: CallableFunction[] = []
+    Object.values(this.mapsObj).forEach( (map: ObjectMap[]) => {
+      map.forEach( (m: ObjectMap) => {
+        m.onMapping = true;
+        cbm.push(m.setPattern.bind(m));
       });
-    }
+    });
+    this.$gf.setMappingCallBack(cbm);
   }
 
   /**
@@ -441,8 +1214,9 @@ export class Rule {
    * @param {number} order
    * @memberof Rule
    */
-  setOrder(order: number) {
+  setOrder(order: number): this {
     this.data.order = order;
+    return this;
   }
 
   /**
@@ -454,19 +1228,9 @@ export class Rule {
     return this.data.order;
   }
 
-  isHidden(): boolean {
-    return this.data.hidden;
-  }
-
-  hide(): this {
-    this.data.hidden = true;
-    return this;
-  }
-
-  show(): this {
-    this.data.hidden = false;
-    return this;
-  }
+  // isHidden(): boolean {
+  //   return this.hidden;
+  // }
 
   /**
    * Invert color order
@@ -474,18 +1238,24 @@ export class Rule {
    * @returns {this}
    * @memberof Rule
    */
-  invertColorOrder(): this {
-    // const ref = this.data.colors;
-    // const copy = ref[0];
-    // ref[0] = ref[2];
-    // ref[2] = copy;
-    this.data.colors.reverse();
-    // this.data.invert = !this.data.invert;
-    // if (this.data.invert) {
-    //   this.data.invert = false;
-    // } else {
-    //   this.data.invert = true;
-    // }
+  _invertColorOrder(): this {
+    // this.data.colors.reverse();
+    this._invertColorOrderFor(this.numberTH);
+    this._invertColorOrderFor(this.stringTH);
+    this._invertColorOrderFor(this.dateTH);
+    return this;
+  }
+
+  _invertColorOrderFor(ths: ObjectTH[]): this {
+    const colors: string[] = [];
+    ths.forEach((th) => {
+      colors.push(th.color);
+    });
+    colors.reverse();
+    let i = 0;
+    ths.forEach((TH) => {
+      TH.color = colors[i++];
+    });
     return this;
   }
 
@@ -496,51 +1266,242 @@ export class Rule {
    * @memberof Rule
    */
   invertThesholds(): this {
-    this.invertColorOrder();
+    this._invertColorOrder();
     this.data.invert = !this.data.invert;
     return this;
   }
 
   /**
+   * Invert threshold
    *
+   * @returns {this}
+   * @memberof Rule
+   */
+  invertThesholdsColors(): this {
+    this._invertColorOrder();
+    this.change()
+    return this;
+  }
+
+  /**
+   * Add a new threshold at the position index, if index is undefined, add to the end.
    *
    * @param {number} index
    * @returns {this}
    * @memberof Rule
    */
-  addColor(index: number): this {
-    const thresholds = this.data.thresholds;
-    const colors = this.data.colors;
-    const colorStart: string = colors[index];
-    let color: string;
-    let value: any;
-    if (index !== colors.length - 1) {
+  addThreshold(index?: number, color?: string, value?: any) {
+    let th: ObjectTH;
+    switch (this.data.type) {
+      case 'number':
+        th = this._addNumberThreshold(index, color, value);
+        break;
+      case 'string':
+        th = this._addStringThreshold(index, color, value);
+        break;
+      case 'date':
+        th = this._addDateThreshold(index, color, value);
+        break;
+      default:
+        throw new Error('Type of threshold unknown : ' + this.data.type);
+        break;
+    }
+    th.events.connect('threshold_changed', this, this._on_TH_threshold_changed.bind(this));
+    return th;
+    // TODO : Needed change() or only in clone ?
+    // this.change();
+  }
+
+  /**
+   * Return a Threshold class
+   *
+   * @param {number} index
+   * @returns {ObjectTH}
+   * @memberof Rule
+   */
+  getThreshold(index: number): ObjectTH {
+    switch (this.data.type) {
+      case 'number':
+        return this.numberTH[index];
+        break;
+      case 'string':
+        return this.stringTH[index];
+        break;
+      case 'date':
+        return this.dateTH[index];
+        break;
+      default:
+        throw new Error('Type of threshold unknown : ' + this.data.type);
+        break;
+    }
+  }
+
+  cloneThreshold(index: number): ObjectTH {
+    const refth = this.getThreshold(index);
+    if (refth !== undefined) {
+      this.addThreshold(index, refth.color, refth.value).import(refth.getData());
+    }
+    this.change();
+    return refth;
+  }
+
+  _addNumberThreshold(index?: number, color?: string, value?: number): NumberTH {
+    const thfTable = this.numberTH;
+    const thdTable = this.data.numberTHData;
+    let finalColor = color;
+    let finalValue = value;
+    const data = NumberTH.getDefaultData();
+    const nth = new NumberTH(data.color, data.comparator, data.value, data);
+    const length = thdTable.length;
+    if (index === undefined || length === 0) {
+      index = length;
+    }
+    if (index > length - 1) {
+      index = length - 1;
+    }
+    let ref = index;
+    if (index === 0 && length > 1) {
+      ref = 1;
+    }
+
+    if (length > 0) {
+      const lth = thfTable[ref];
+      nth.import(lth.getData());
       const ratio = 0.5;
-      let colorEnd = colors[index + 1];
-      try {
-        // color = $GF.utils.getRatioColor(ratio, colorStart, colorEnd);
-        let f = chroma.scale([colorStart, colorEnd]).mode('lrgb');
-        color = f(ratio).hex();
-      } catch (error) {
-        $GF.log.error(error);
-        color = colorStart;
+      // Color
+      if (finalColor === undefined) {
+        let beginColor = lth.color;
+        if (ref < length - 1 && index !== 0) {
+          const endColor = thfTable[ref + 1].color;
+          finalColor = $GF.calculateColorForRatio(beginColor, endColor, ratio);
+        } else {
+          finalColor = beginColor;
+        }
+        if (finalColor !== undefined) {
+        }
       }
-      if (this.data.type === 'number') {
-        let absoluteDistance = thresholds[index] - thresholds[index - 1];
-        value = absoluteDistance / 2 + thresholds[index - 1];
-      } else {
-        value = this.data.stringThresholds[index - 1];
+      // Value
+      if (finalValue === undefined) {
+        let beginValue = lth.value;
+        if (ref < length - 1 && index !== 0) {
+          const endValue = thfTable[ref + 1].value;
+          finalValue = $GF.calculateValueForRatio(beginValue, endValue, ratio);
+        } else {
+          finalValue = beginValue;
+        }
       }
-    } else {
-      color = colorStart;
     }
-    this.data.colors.splice(index + 1, 0, color);
-    if (this.data.type === 'number') {
-      this.data.thresholds.splice(index, 0, value);
-    } else if (this.data.type === 'string') {
-      this.data.stringThresholds.splice(index, 0, value);
+    if (finalColor !== undefined) {
+      nth.color = finalColor;
     }
-    return this;
+    if (finalValue !== undefined) {
+      nth.value = finalValue;
+    }
+    thfTable.splice(index + 1, 0, nth);
+    thdTable.splice(index + 1, 0, data);
+    return nth;
+  }
+
+  private _addStringThreshold(index?: number, color?: string, value?: string): StringTH {
+    const thfTable = this.stringTH;
+    const thdTable = this.data.stringTHData;
+    let finalColor = color;
+    let finalValue = value;
+    const data = StringTH.getDefaultData();
+    const nth = new StringTH(data.color, data.comparator, data.value, data);
+    const length = thdTable.length;
+    if (index === undefined || length === 0) {
+      index = length;
+    }
+    if (index > length - 1) {
+      index = length - 1;
+    }
+    let ref = index;
+    if (index === 0 && length > 1) {
+      ref = 1;
+    }
+
+    if (length > 0) {
+      const lth = thfTable[ref];
+      nth.import(lth.getData());
+      const ratio = 0.5;
+      // Color
+      if (finalColor === undefined) {
+        let beginColor = lth.color;
+        if (ref < length - 1 && index !== 0) {
+          const endColor = thfTable[ref + 1].color;
+          finalColor = $GF.calculateColorForRatio(beginColor, endColor, ratio);
+        } else {
+          finalColor = beginColor;
+        }
+        if (finalColor !== undefined) {
+        }
+      }
+      // Value
+      if (finalValue === undefined) {
+        finalValue = lth.value;
+      }
+    }
+    if (finalColor !== undefined) {
+      nth.color = finalColor;
+    }
+    if (finalValue !== undefined) {
+      nth.value = finalValue;
+    }
+    thfTable.splice(index + 1, 0, nth);
+    thdTable.splice(index + 1, 0, data);
+    return nth;
+  }
+
+  _addDateThreshold(index?: number, color?: string, value?: string | number, previousData?: any): DateTH {
+    const thfTable = this.dateTH;
+    const thdTable = this.data.dateTHData;
+    let finalColor = color;
+    let finalValue = value;
+    const data = DateTH.getDefaultData();
+    const nth = new DateTH(data.color, data.comparator, data.value, data, previousData);
+    const length = thdTable.length;
+    if (index === undefined || length === 0) {
+      index = length;
+    }
+    if (index > length - 1) {
+      index = length - 1;
+    }
+    let ref = index;
+    if (index === 0 && length > 1) {
+      ref = 1;
+    }
+
+    if (length > 0) {
+      const lth = thfTable[ref];
+      nth.import(lth.getData());
+      const ratio = 0.5;
+      // Color
+      if (finalColor === undefined) {
+        let beginColor = lth.color;
+        if (ref < length - 1 && index !== 0) {
+          const endColor = thfTable[ref + 1].color;
+          finalColor = $GF.calculateColorForRatio(beginColor, endColor, ratio);
+        } else {
+          finalColor = beginColor;
+        }
+        if (finalColor !== undefined) {
+        }
+      }
+      // Value
+      if (finalValue === undefined) {
+        finalValue = lth.value;
+      }
+    }
+    if (finalColor !== undefined) {
+      nth.color = finalColor;
+    }
+    if (finalValue !== undefined) {
+      nth.value = finalValue;
+    }
+    thfTable.splice(index + 1, 0, nth);
+    thdTable.splice(index + 1, 0, data);
+    return nth;
   }
 
   /**
@@ -550,32 +1511,118 @@ export class Rule {
    * @returns {this}
    * @memberof Rule
    */
-  removeColor(index: number): this {
-    this.data.thresholds.splice(index - 1, 1);
-    this.data.stringThresholds.splice(index - 1, 1);
-    this.data.colors.splice(index, 1);
+  removeThreshold(index: number): this {
+    const ths = this.getThresholds();
+    const thd = this.getThresholdDatas();
+    ths.splice(index, 1);
+    thd.splice(index, 1);
+    this.change();
     return this;
   }
 
   /**
-   * Return a color
-   *
-   * @param {number} index
-   * @returns {string} html color
-   * @memberof Rule
-   */
-  getColor(index: number): string {
-    return this.data.colors[index];
-  }
-
-  /**
-   * Return Array of html colors
+   * Return Thresholds Array
    *
    * @returns {string[]}
    * @memberof Rule
    */
-  getColors(): string[] {
-    return this.data.colors;
+
+  getThresholds(): ObjectTH[] {
+    switch (this.data.type) {
+      case 'number':
+        return this.numberTH;
+        break;
+      case 'string':
+        return this.stringTH;
+        break;
+      case 'date':
+        return this.dateTH;
+        break;
+      default:
+        throw new Error('Type of threshold unknown : ' + this.data.type);
+        break;
+    }
+  }
+
+  clearThresholds(): this {
+    this._clearNumberThresholds();
+    this._clearStringThresholds();
+    this._clearDateThresholds();
+    return this;
+  }
+
+  initThresholds(): this {
+    // this.clearThresholds();
+    this._initNumberThresholds();
+    this._initStringThresholds();
+    this._initDateThresholds();
+    return this;
+  }
+
+  private _clearNumberThresholds(): this {
+    this.data.numberTHData = [];
+    this.numberTH = [];
+    return this;
+  }
+
+  private _initNumberThresholds(): this {
+    this._clearNumberThresholds();
+    this._addNumberThreshold(0, 'rgba(245, 54, 54, 0.9)', 0);
+    this._addNumberThreshold(1, 'rgba(237, 129, 40, 0.89)', 50);
+    this._addNumberThreshold(2, 'rgba(50, 172, 45, 0.97)', 80);
+    return this;
+  }
+
+  private _clearStringThresholds(): this {
+    this.data.stringTHData = [];
+    this.stringTH = [];
+    return this;
+  }
+
+  private _initStringThresholds(): this {
+    this._clearStringThresholds();
+    this._addStringThreshold(0, 'rgba(245, 54, 54, 0.9)', '/.*/');
+    this._addStringThreshold(1, 'rgba(237, 129, 40, 0.89)', '/.*warning.*/');
+    this._addStringThreshold(2, 'rgba(50, 172, 45, 0.97)', '/.*(success|ok).*/');
+    return this;
+  }
+
+  private _clearDateThresholds(): this {
+    this.data.dateTHData = [];
+    this.dateTH = [];
+    return this;
+  }
+
+  private _initDateThresholds(): this {
+    this._clearDateThresholds();
+    this._addDateThreshold(0, 'rgba(245, 54, 54, 0.9)', '0d');
+    this._addDateThreshold(1, 'rgba(237, 129, 40, 0.89)', '-1d');
+    this._addDateThreshold(2, 'rgba(50, 172, 45, 0.97)', '-1w');
+    return this;
+  }
+
+  /**
+   * Return data threshold array
+   *
+   * @returns {string[]}
+   * @memberof Rule
+   */
+
+  getThresholdDatas(): ObjectTHData[] {
+    switch (this.data.type) {
+      case 'number':
+        return this.data.numberTHData;
+        break;
+      case 'string':
+        return this.data.stringTHData;
+        break;
+      case 'date':
+        return this.data.dateTHData;
+        break;
+      default:
+        throw new Error('Type of threshold unknown : ' + this.data.type);
+        break;
+    }
   }
 
   /**
@@ -584,8 +1631,11 @@ export class Rule {
    * @returns {number}
    * @memberof Rule
    */
-  getColorsCount(): number {
-    return this.data.colors.length;
+  // getColorsCount(): number {
+  //   return this.data.colors.length;
+  // }
+  getThresholdCount(): number {
+    return this.getThresholds().length;
   }
 
   //
@@ -617,7 +1667,7 @@ export class Rule {
    * @memberof Rule
    */
   toTooltipize(level: number): boolean {
-    if (this.data.tooltip === false) {
+    if (this.data.tooltip === false && this.data.tpMetadata === false) {
       return false;
     }
     if (this.data.tooltipOn === 'a') {
@@ -629,24 +1679,107 @@ export class Rule {
     return false;
   }
 
-  //
-  // Series|Tables
-  //
   /**
-   * Return boolean if metrics is matched by rule
+   * Return if state is matched
    *
-   * @param {Metric} metric
+   * @param {State} state
    * @returns {boolean}
    * @memberof Rule
    */
-  matchMetric(metric: Metric): boolean {
-    if (this.data.metricType === 'serie' && metric.type === 'serie') {
-      return $GF.utils.matchString(metric.getName(), this.data.pattern);
+  MatchState(state: State): boolean {
+    const xcell = state.getXCell();
+    let mapOptions = this.getShapeMapOptions();
+    let value = xcell.getDefaultValues(mapOptions);
+    if (this.matchShape(value, mapOptions)) {
+      return true;
     }
-    if (this.data.metricType === 'table' && metric.type === 'table') {
-      return metric.getName() === this.data.refId;
+    mapOptions = this.getTextMapOptions();
+    value = xcell.getDefaultValues(mapOptions);
+    if (this.matchText(value, mapOptions)) {
+      return true;
+    }
+    mapOptions = this.getLinkMapOptions();
+    value = xcell.getDefaultValues(mapOptions);
+    if (this.matchLink(value, mapOptions)) {
+      return true;
+    }
+    mapOptions = this.getEventMapOptions();
+    value = xcell.getDefaultValues(mapOptions);
+    if (this.matchEvent(value, mapOptions)) {
+      return true;
     }
     return false;
+  }
+
+  //
+  // Private methods maps
+  //
+  _matchMaps(
+    type: gf.TTypeMap,
+    pattern: string | null,
+    options: gf.TRuleMapOptions = this._getMapsOptions(type)
+  ): boolean {
+    const maps = this._getMapsObjType(type);
+    let found = false;
+    const length = maps.length;
+    for (let index = 0; index < length; index++) {
+      const map = maps[index];
+      found = map.match(pattern, options);
+      if (found) {
+        break;
+      }
+    }
+    return found;
+  }
+
+  _getMapsDat() {
+    return this.data.mapsDat;
+  }
+
+  _getRuleMapsData(type: gf.TTypeMap): gf.TRuleMapData {
+    return this._getMapsDat()[`${type}s`];
+  }
+
+  _getMapsObj() {
+    return this.mapsObj;
+  }
+
+  _getMapsObjType(type: gf.TTypeMap): ObjectMap[] {
+    return this._getMapsObj()[`${type}s`];
+  }
+
+  _getMapsDatList(type: gf.TTypeMap): DataMap[] {
+    return this._getRuleMapsData(type).dataList;
+  }
+
+  _getMapsOptions(type: gf.TTypeMap): gf.TRuleMapOptions {
+    return this._getRuleMapsData(type).options;
+  }
+
+  _addMaps(map: ObjectMap) {
+    const maps = this._getMapsObjType(map.getType());
+    const datas = this._getMapsDatList(map.getType());
+    maps.push(map);
+    datas.push(map.getData());
+  }
+
+  _removeMaps(map: number | ObjectMap, type: gf.TTypeMap) {
+    const maps = this._getMapsObjType(type);
+    const datas = this._getMapsDatList(type);
+    let index = -1;
+    if (typeof map !== 'number') {
+      index = maps.indexOf(map);
+    }
+    if (typeof map === 'number') {
+      index = map;
+    }
+    if (index !== -1) {
+      maps[index].events.disconnect('map_changed', this);
+      maps[index].free();
+      maps.splice(index, 1);
+      datas.splice(index, 1);
+    }
+    this.change();
   }
 
   //
@@ -658,12 +1791,24 @@ export class Rule {
    * @param {string} pattern
    * @memberof Rule
    */
-  addShapeMap(pattern: string): ShapeMap {
+  addShapeMap(pattern = ''): ShapeMap {
     const data = ShapeMap.getDefaultData();
-    const m = new ShapeMap(pattern, data);
-    this.shapeMaps.push(m);
-    this.data.shapeData.push(data);
+    const m = new ShapeMap(this.$gf, pattern, data);
+    m.setOptions(this.getShapeMapOptions());
+    this._addMaps(m);
+    m.events.connect('map_changed', this, this._on_map_map_changed.bind(this));
     return m;
+  }
+
+  /**
+   * Duplicate shapeMap
+   *
+   * @param {ShapeMap} initial
+   * @returns {ShapeMap}
+   * @memberof Rule
+   */
+  cloneShapeMap(initial: ShapeMap): ShapeMap {
+    return this.addShapeMap().import(initial);
   }
 
   /**
@@ -673,10 +1818,13 @@ export class Rule {
    * @param {number} index
    * @memberof Rule
    */
-  removeShapeMap(index: number): this {
-    this.data.shapeData.splice(index, 1);
-    this.shapeMaps.splice(index, 1);
+  removeShapeMap(map: number | ShapeMap): this {
+    this._removeMaps(map, 'shape');
     return this;
+  }
+
+  getShapeMapOptions(): gf.TRuleMapOptions {
+    return this._getMapsOptions('shape');
   }
 
   /**
@@ -687,7 +1835,13 @@ export class Rule {
    * @memberof Rule
    */
   getShapeMap(index: number): ShapeMap {
-    return this.shapeMaps[index];
+    const maps = this._getMapsObjType('shape');
+    const map = maps[index];
+    if (map instanceof ShapeMap) {
+      return map;
+    } else {
+      throw new Error('map is not an instance of ShapeMap');
+    }
   }
 
   /**
@@ -696,8 +1850,10 @@ export class Rule {
    * @returns {Array<ShapeMap>}
    * @memberof Rule
    */
-  getShapeMaps(): ShapeMap[] {
-    return this.shapeMaps;
+  getShapeMaps(): ShapeMapArray {
+    // const maps = this._getObjectListMap('shape');
+    const maps = this._getMapsObj()['shapes'];
+    return maps;
   }
 
   /**
@@ -707,140 +1863,291 @@ export class Rule {
    * @returns {boolean}
    * @memberof Rule
    */
-  matchShape(pattern: string | null): boolean {
-    let found = false;
-    this.shapeMaps.forEach(element => {
-      if (element.match(pattern, this.data.shapeRegEx)) {
-        found = true;
-      }
-    });
-    return found;
+  matchShape(pattern: string | null, options: gf.TRuleMapOptions = this.getShapeMapOptions()): boolean {
+    return this._matchMaps('shape', pattern, options);
   }
 
   //
   // TEXT MAPS
   //
-  addTextMap(pattern: string): TextMap {
+  addTextMap(pattern = ''): TextMap {
     const data = TextMap.getDefaultData();
-    const m = new TextMap(pattern, data);
-    this.textMaps.push(m);
-    this.data.textData.push(data);
+    const m = new TextMap(this.$gf, pattern, data);
+    m.setOptions(this.getTextMapOptions());
+    this._addMaps(m);
+    m.events.connect('map_changed', this, this._on_map_map_changed.bind(this));
     return m;
   }
 
-  removeTextMap(index: number) {
-    this.data.textData.splice(index, 1);
-    this.textMaps.splice(index, 1);
+  /**
+   * Duplicate and add textMap
+   *
+   * @param {ShapeMap} initial
+   * @returns {ShapeMap}
+   * @memberof Rule
+   */
+  cloneTextMap(initial: TextMap): TextMap {
+    return this.addTextMap().import(initial);
   }
 
+  /**
+   * Remove TextMap
+   *
+   * @param {number} map
+   * @memberof Rule
+   */
+  removeTextMap(map: number | TextMap): this {
+    this._removeMaps(map, 'text');
+    return this;
+  }
+
+  getTextMapOptions(): gf.TRuleMapOptions {
+    return this._getMapsOptions('text');
+  }
+
+  /**
+   * Get a TextMap at position
+   *
+   * @param {number} index
+   * @returns {TextMap}
+   * @memberof Rule
+   */
   getTextMap(index: number): TextMap {
-    return this.textMaps[index];
+    const maps = this._getMapsObjType('text');
+    const map = maps[index];
+    if (map instanceof TextMap) {
+      return map;
+    } else {
+      throw new Error('map is not an instance of TextMap');
+    }
   }
 
+  /**
+   * Get TextMaps as array
+   *
+   * @returns {TextMap[]}
+   * @memberof Rule
+   */
   getTextMaps(): TextMap[] {
-    return this.textMaps;
+    // return <TextMap[]> this._getMapsObjType('text');
+    const maps = this._getMapsObj()['texts'];
+    return maps;
   }
 
-  matchText(pattern: string | null): boolean {
-    let found = false;
-    this.textMaps.forEach(element => {
-      if (element.match(pattern)) {
-        found = true;
-      }
-    });
-    return found;
+  /**
+   * Match pattern
+   *
+   * @param {(string | null)} pattern
+   * @returns {boolean}
+   * @memberof Rule
+   */
+  matchText(pattern: string | null, options: gf.TRuleMapOptions = this.getTextMapOptions()): boolean {
+    return this._matchMaps('text', pattern, options);
   }
 
-  //
-  // Event MAPS
-  //
-  addEventMap(pattern: string): EventMap {
+  /**
+   * Add an Event Map
+   *
+   * @param {string}
+   * @returns {EventMap}
+   * @memberof Rule
+   */
+  addEventMap(pattern = ''): EventMap {
     const data = EventMap.getDefaultData();
-    const m = new EventMap(pattern, data);
-    this.eventMaps.push(m);
-    this.data.eventData.push(data);
+    const m = new EventMap(this.$gf, pattern, data);
+    m.setOptions(this.getEventMapOptions());
+    this._addMaps(m);
+    m.events.connect('map_changed', this, this._on_map_map_changed.bind(this));
     return m;
   }
 
-  removeEventMap(index: number) {
-    this.data.eventData.splice(index, 1);
-    this.eventMaps.splice(index, 1);
+  /**
+   * Clone an evenMap
+   *
+   * @param {EventMap} map
+   * @returns {EventMap}
+   * @memberof Rule
+   */
+  cloneEventMap(map: EventMap): EventMap {
+    return this.addEventMap().import(map.getData());
+  }
+
+  removeEventMap(index: number | EventMap): this {
+    this._removeMaps(index, 'event');
+    return this;
+  }
+
+  getEventMapOptions(): gf.TRuleMapOptions {
+    return this._getMapsOptions('event');
   }
 
   getEventMap(index: number): EventMap {
-    return this.eventMaps[index];
+    const maps = this._getMapsObjType('event');
+    const map = maps[index];
+    if (map instanceof EventMap) {
+      return map;
+    } else {
+      throw new Error('map is not an instance of EventMap');
+    }
   }
 
   getEventMaps(): EventMap[] {
-    return this.eventMaps;
+    // return <EventMap[]> this._getMapsObjType('event');
+    const maps = this._getMapsObj()['events'];
+    return maps;
   }
 
-  matchEvent(pattern: string | null): boolean {
-    let found = false;
-    this.eventMaps.forEach(element => {
-      if (element.match(pattern)) {
-        found = true;
-      }
-    });
-    return found;
+  matchEvent(pattern: string | null, options: gf.TRuleMapOptions = this.getEventMapOptions()): boolean {
+    return this._matchMaps('event', pattern, options);
   }
 
   //
   // LINK MAPS
   //
-  addLinkMap(pattern: string): LinkMap {
-    $GF.log.info('Rule.addLinkMap()');
+  addLinkMap(pattern = ''): LinkMap {
     const data = LinkMap.getDefaultData();
-    const m = new LinkMap(pattern, data);
-    m.import(data);
-    this.linkMaps.push(m);
-    this.data.linkData.push(data);
+    const m = new LinkMap(this.$gf, pattern, data);
+    m.setOptions(this.getLinkMapOptions());
+    // m.import(data);
+    this._addMaps(m);
+    m.events.connect('map_changed', this, this._on_map_map_changed.bind(this));
     return m;
   }
 
-  removeLinkMap(index: number) {
-    this.data.linkData.splice(index, 1);
-    this.linkMaps.splice(index, 1);
+  /**
+   * Duplicate linkMap
+   *
+   * @param {LinkMap} initial
+   * @returns {LinkMap}
+   * @memberof Rule
+   */
+  cloneLinkMap(initial: LinkMap): LinkMap {
+    return this.addLinkMap().import(initial);
   }
 
+  /**
+   * Remove a linkmap at position
+   *
+   * @param {number} index
+   * @memberof Rule
+   */
+  removeLinkMap(index: number | LinkMap): this {
+    this._removeMaps(index, 'link');
+    return this;
+  }
+
+  getLinkMapOptions(): gf.TRuleMapOptions {
+    return this._getMapsOptions('link');
+  }
+
+  /**
+   * Get LinkMap at position
+   *
+   * @param {number} index
+   * @returns {LinkMap}
+   * @memberof Rule
+   */
   getLinkMap(index: number): LinkMap {
-    return this.linkMaps[index];
+    const maps = this._getMapsObjType('link');
+    const map = maps[index];
+    if (map instanceof LinkMap) {
+      return map;
+    } else {
+      throw new Error('map is not an instance of LinkMap');
+    }
   }
 
+  /**
+   * Get all LinkMap as array
+   *
+   * @returns {LinkMap[]}
+   * @memberof Rule
+   */
   getLinkMaps(): LinkMap[] {
-    return this.linkMaps;
+    // return <LinkMap[]> this._getMapsObjType('link');
+    const maps = this._getMapsObj()['links'];
+    return maps;
   }
 
-  matchLink(pattern: string | null): boolean {
-    let found = false;
-    this.linkMaps.forEach(element => {
-      if (element.match(pattern)) {
-        found = true;
-      }
-    });
-    return found;
+  /**
+   * Verify if one of links is matched
+   *
+   * @param {(string | null)} pattern
+   * @returns {boolean}
+   * @memberof Rule
+   */
+  matchLink(pattern: string | null, options: gf.TRuleMapOptions = this.getLinkMapOptions()): boolean {
+    return this._matchMaps('link', pattern, options);
   }
 
   //
   // STRING VALUE MAPS
   //
-  addValueMap(value: any, text: string): ValueMap {
+  addValueMap(value?: any, text?: string): ValueMap {
     const data: gf.TValueMapData = ValueMap.getDefaultdata();
     const m = new ValueMap(value, text, data);
+    m.events.connect('map_changed', this, this._on_map_map_changed.bind(this));
     this.valueMaps.push(m);
     this.data.valueData.push(data);
+    this.change();
     return m;
   }
 
-  removeValueMap(index) {
-    this.data.valueData.splice(index, 1);
-    this.valueMaps.splice(index, 1);
+  /**
+   * Clone ValueMap at position
+   *
+   * @param {number} index
+   * @returns {ValueMap}
+   * @memberof Rule
+   */
+  cloneValueMap(index: number): ValueMap {
+    const data = this.getValueMap(index).getData();
+    return this.addValueMap().import(data);
   }
 
-  getValueMap(index): ValueMap {
+  /**
+   * Remove a ValueMap at position
+   *
+   * @param {number} index
+   * @memberof Rule
+   */
+  removeValueMap(map: number | ValueMap): this {
+    let index = -1;
+    if(map instanceof ValueMap) {
+      index = this.valueMaps.indexOf(map);
+    }
+    if(typeof map === 'number') {
+      index = map;
+      map = this.valueMaps[index];
+    }
+    if(index === -1 ) {
+      throw new Error("map is not an instance of ValueMap");
+    }
+    map.events.disconnect('map_changed', this);
+    map.free();
+    this.data.valueData.splice(index, 1);
+    this.valueMaps.splice(index, 1);
+    this.change();
+    return this;
+  }
+
+  /**
+   * Get a ValueMap at position
+   *
+   * @param {number} index
+   * @returns {ValueMap}
+   * @memberof Rule
+   */
+  getValueMap(index: number): ValueMap {
     return this.valueMaps[index];
   }
 
+  /**
+   * Get all ValueMaps as array
+   *
+   * @returns {ValueMap[]}
+   * @memberof Rule
+   */
   getValueMaps(): ValueMap[] {
     return this.valueMaps;
   }
@@ -848,43 +2155,117 @@ export class Rule {
   //
   // STRING RANGE VALUE MAPS
   //
-  addRangeMap(from, to, text): RangeMap {
+  /**
+   * Add a RangeMap
+   *
+   * @param {*} [from]
+   * @param {*} [to]
+   * @param {*} [text]
+   * @returns {RangeMap}
+   * @memberof Rule
+   */
+  addRangeMap(from?: any, to?: any, text?: any): RangeMap {
     const data = RangeMap.getDefaultData();
     const m = new RangeMap(from, to, text, data);
+    m.events.connect('map_changed', this, this._on_map_map_changed.bind(this));
     this.rangeMaps.push(m);
     this.data.rangeData.push(data);
+    this.change();
     return m;
   }
 
-  removeRangeMap(index) {
-    this.data.rangeData.splice(index, 1);
-    this.rangeMaps.splice(index, 1);
+  /**
+   * Clone RangeMap at position
+   *
+   * @param {number} index
+   * @returns {RangeMap}
+   * @memberof Rule
+   */
+  cloneRangeMap(index: number): RangeMap {
+    const data = this.getRangeMap(index).getData();
+    const range = this.addRangeMap().import(data);
+    this.change();
+    return range;
   }
 
-  getRangeMap(index): RangeMap {
+  /**
+   * Remove a RangeMap at position
+   *
+   * @param {number} index
+   * @memberof Rule
+   */
+  removeRangeMap(map: number | RangeMap) {
+    let index = -1;
+    if(map instanceof RangeMap) {
+      index = this.rangeMaps.indexOf(map);
+    }
+    if(typeof map === 'number') {
+      index = map;
+      map = this.rangeMaps[index];
+    }
+    if(index === -1 ) {
+      throw new Error("map is not an instance of RangeMap");
+    }
+    map.events.disconnect('map_changed', this);
+    map.free();
+    this.data.rangeData.splice(index, 1);
+    this.rangeMaps.splice(index, 1);
+    this.change();
+  }
+
+  /**
+   * Get a RangeMap at position
+   *
+   * @param {number} index
+   * @returns {RangeMap}
+   * @memberof Rule
+   */
+  getRangeMap(index: number): RangeMap {
     return this.rangeMaps[index];
   }
 
+  /**
+   * Get all RangeMaps as array
+   *
+   * @returns {RangeMap[]}
+   * @memberof Rule
+   */
   getRangeMaps(): RangeMap[] {
     return this.rangeMaps;
   }
 
-  hideRangeMap(index): this {
-    this.rangeMaps[index].hide();
-    return this;
-  }
+  //TODO : remove
+  // hideRangeMap(index: number): this {
+  //   this.getRangeMap(index).hide();
+  //   return this;
+  // }
 
-  showRangeMap(index): this {
-    this.rangeMaps[index].show();
-    return this;
-  }
+  //TODO : remove
+  // showRangeMap(index: number): this {
+  //   this.getRangeMap(index).show();
+  //   return this;
+  // }
 
+  //
+  // DIVERS
+  //
+
+  /**
+   * Get executed time of last execution of rule
+   *
+   * @returns {string}
+   * @memberof Rule
+   */
   getExectedTime(): string {
     return typeof this.execTimes === 'number' ? `${this.execTimes.toFixed(2)} ms` : `${this.execTimes} ms`;
   }
 
   //
-  // Format value
+  // METRICS
+  //
+
+  //
+  // THRESHOLDS
   //
   /**
    * Get color according to value
@@ -893,75 +2274,207 @@ export class Rule {
    * @returns {string} html color
    * @memberof Rule
    */
-  getColorForValue(value: any): string {
-    if (!this.data.gradient || this.data.type !== 'number') {
-      let level = this.getThresholdLevel(value);
-      return this.getColorForLevel(level);
-    }
-    if (this.data.type === 'number') {
-      const thresholds = this.data.thresholds;
-      const colors = this.data.colors;
-      let l = thresholds.length;
-      // No Thresholds
-      if (thresholds === undefined || l === 0) {
-        return colors[0];
-      }
+  getThresholdColor(value: any): string {
+    switch (this.data.type) {
+      case 'number':
+        return this._getColorForNumberTH(value);
+        break;
 
-      let cursor = 0;
-      for (let index = 0; index < l; index++) {
-        const t = thresholds[index];
-        if (value < t) {
-          break;
-        }
-        cursor = index;
-      }
-      // value Lower than min level
-      if (cursor === 0 && value <= thresholds[0]) {
-        return colors[0];
-      }
-      // value upper then max level
-      if (cursor === l - 1) {
-        return colors[cursor + 1];
-      }
-      // Or
-      let absoluteDistance = thresholds[cursor + 1] - thresholds[cursor];
-      let valueDistanceFromMin = value - thresholds[cursor];
-      let ratio = valueDistanceFromMin / absoluteDistance;
-      // let color = $GF.utils.getRatioColor(ratio, colors[cursor + 1], colors[cursor + 2]);
-      let color = colors[cursor + 1];
-      try {
-        color = chroma
-          .scale([colors[cursor + 1], colors[cursor + 2]])
-          .mode('lrgb')(ratio)
-          .hex();
-      } catch (error) {
-        color = colors[cursor + 1];
-      }
-      return color;
+      case 'string':
+        return this._getColorForStringTH(value);
+        break;
+
+      case 'date':
+        return this._getColorForDateTH(value);
+        break;
+
+      default:
+        throw new Error('Data type unknown' + this.data.type);
+        break;
     }
-    return '';
   }
 
   /**
-   * Get color according level (-1,0,1,2)
+   * Get a color between 2 colors with a ratio
+   *
+   * @private
+   * @param {string} beginColor
+   * @param {string} endColor
+   * @param {number} ratio
+   * @returns {string}
+   * @memberof Rule
+   */
+  // _getColorForRatio(beginColor: string, endColor: string, ratio: number): string {
+  //   let color = endColor;
+  //   try {
+  //     color = chroma
+  //       .scale([beginColor, endColor])
+  //       .mode('lrgb')(ratio)
+  //       .hex();
+  //   } catch (error) {
+  //     color = endColor;
+  //   }
+  //   return color;
+  // }
+
+  /**
+   * Get a value between 2 values with a ratio
+   *
+   * @private
+   * @param {number} beginValue
+   * @param {number} endValue
+   * @param {number} ratio
+   * @returns
+   * @memberof Rule
+   */
+  // _getValueForRatio(beginValue: number, endValue: number, ratio: number) {
+  //   return beginValue + (endValue - beginValue) * ratio;
+  // }
+
+  /**
+   * Get a ratio, used for parameters of _getColorForRatio
+   *
+   * @private
+   * @param {number} beginValue
+   * @param {number} endValue
+   * @param {number} value
+   * @returns {number}
+   * @memberof Rule
+   */
+  // _getRatioForValue(beginValue: number, endValue: number, value: number): number {
+  //   if (value < beginValue || value > endValue) {
+  //     throw new Error(
+  //       `Cannot calculate ratio for value ${value} because value is less than ${beginValue} or greater than ${endValue}`
+  //     );
+  //   }
+  //   let absoluteDistance = endValue - beginValue;
+  //   let valueDistanceFromMin = value - beginValue;
+  //   let ratio = valueDistanceFromMin / absoluteDistance;
+  //   return ratio;
+  // }
+
+  _getColorForNumberTH(value: number): string {
+    const index = this._getIndexNumberTHForValue(value);
+    if (this.data.gradient) {
+      if (index === 0) {
+        return this.numberTH[index].color;
+      }
+      if (index === this.numberTH.length - 1) {
+        return this.numberTH[index].color;
+      }
+      const beginColor = this.numberTH[index].color;
+      const beginValue = this.numberTH[index].value;
+      const endColor = this.numberTH[index + 1].color;
+      const endValue = this.numberTH[index + 1].value;
+      const ratio = $GF.calculateRatioForValue(beginValue, endValue, value);
+      return $GF.calculateColorForRatio(beginColor, endColor, ratio);
+    }
+    return this.numberTH[index].color;
+  }
+
+  _getIndexTHForValue(value: any): number {
+    switch (this.data.type) {
+      case 'number':
+        return this._getIndexNumberTHForValue(value);
+        break;
+      case 'string':
+        return this._getIndexStringTHForValue(value);
+        break;
+      case 'date':
+        return this._getIndexDateTHForValue(value);
+        break;
+      default:
+        throw new Error('Type of threshold unknown : ' + this.data.type);
+        break;
+    }
+  }
+
+  _getIndexNumberTHForValue(value: number): number {
+    let index = -1;
+    for (let i = 0; i < this.numberTH.length; i++) {
+      const th = this.numberTH[i];
+      // Base
+      if (i === 0) {
+        index = i;
+      } else {
+        if (!th.hidden) {
+          if (th.match(value)) {
+            index = i;
+          } else {
+            break;
+          }
+        }
+      }
+    }
+    return index;
+  }
+
+  _getIndexStringTHForValue(value: string): number {
+    let index = -1;
+    for (let i = 0; i < this.stringTH.length; i++) {
+      const th = this.stringTH[i];
+      // Base
+      if (i === 0) {
+        index = i;
+      } else {
+        if (!th.hidden && th.match(value)) {
+          index = i;
+        }
+      }
+    }
+    return index;
+  }
+
+  _getColorForStringTH(value: string): string {
+    return this.stringTH[this._getIndexStringTHForValue(value)].color;
+  }
+
+  _getIndexDateTHForValue(value: string): number {
+    let index = -1;
+    for (let i = 0; i < this.dateTH.length; i++) {
+      const th = this.dateTH[i];
+      // Base
+      if (i === 0) {
+        index = i;
+      } else {
+        if (!th.hidden && th.match(value)) {
+          index = i;
+        }
+      }
+    }
+    return index;
+  }
+
+  _getColorForDateTH(value: string): string {
+    return this.dateTH[this._getIndexDateTHForValue(value)].color;
+  }
+
+  /**
+   * Get color according level (-1,0,1,2...)
    *
    * @param {*} level
    * @returns
    * @memberof Rule
    */
-  getColorForLevel(level: number): string {
-    const colors = this.data.colors;
-    if (level < 0) {
-      return colors[0];
+  getThresholdColorForLevel(level: number): string {
+    const index = this.getThresholdIndexForLevel(level);
+    const th = this.getThreshold(index);
+    return th.color;
+  }
+
+  /**
+   * Return an index for a level
+   *
+   * @param {number} level
+   * @returns {number}
+   * @memberof Rule
+   */
+  getThresholdIndexForLevel(level: number): number {
+    let length = this.getThresholds().length;
+    if (this.data.invert) {
+      return level;
     }
-    let l = level;
-    if (!this.data.invert) {
-      l = this.data.colors.length - 1 - level;
-    }
-    if (colors[l] !== undefined) {
-      return colors[l];
-    }
-    return colors[0];
+    return length - 1 - level;
   }
 
   /**
@@ -972,52 +2485,45 @@ export class Rule {
    * @memberof Rule
    */
   getThresholdLevel(value: any): number {
-    // NUMBER
-    if (this.data.type === 'number') {
-      let thresholdLevel = 0;
-      let thresholds = this.data.thresholds;
-
-      if (thresholds === undefined || thresholds.length === 0) {
-        return 0;
-      }
-
-      let l = thresholds.length;
-      for (let index = 0; index < l; index++) {
-        const t = thresholds[index];
-        if (value < t) {
-          break;
-        }
-        thresholdLevel = index + 1;
-      }
-
-      if (!this.data.invert) {
-        thresholdLevel = this.data.colors.length - 1 - thresholdLevel;
-      }
-      return thresholdLevel;
+    let index = this._getIndexTHForValue(value);
+    let length = this.getThresholds().length;
+    if (this.data.invert && index !== -1) {
+      return index;
     }
-    // STRING
-    if (this.data.type === 'string') {
-      let thresholdLevel = 0;
-      const formatedValue = this.getFormattedValue(value);
-      let thresholds = this.data.stringThresholds;
-      if (thresholds === undefined || thresholds.length === 0) {
-        return 0;
-      }
-      let l = thresholds.length;
-      for (let index = 0; index < l; index++) {
-        const t = thresholds[index];
-        if ($GF.utils.matchString(value, t) || $GF.utils.matchString(formatedValue, t)) {
-          thresholdLevel = index + 1;
-          break;
-        }
-      }
-
-      if (!this.data.invert) {
-        thresholdLevel = this.data.colors.length - 1 - thresholdLevel;
-      }
-      return thresholdLevel;
+    if (index !== -1) {
+      return length - 1 - index;
     }
-    return 0;
+    return index;
+  }
+
+  /**
+   * Get the level according objet TH
+   *
+   * @param {ObjectTH} th
+   * @returns {number}
+   * @memberof Rule
+   */
+  getThresholdLevelForTH(th: ObjectTH): number {
+    const ths = this.getThresholds();
+    const index = ths.indexOf(th);
+    if (index !== -1) {
+      return this.data.invert ? index : this.getThresholdCount() - 1 - index;
+    }
+    return index;
+  }
+
+  /**
+   * Get the level according index
+   *
+   * @param {ObjectTH} th
+   * @returns {number}
+   * @memberof Rule
+   */
+  getThresholdLevelForIndex(index: number): number {
+    if (index !== -1) {
+      return this.data.invert ? index : this.getThresholdCount() - 1 - index;
+    }
+    return index;
   }
 
   /**
@@ -1027,13 +2533,13 @@ export class Rule {
    * @returns {(string | number | null)}
    * @memberof Rule
    */
-  getValueForMetric(metric: Metric): string | number | null {
+  getValueForMetric(metric: ObjectMetric): string | number | null {
     if (this.matchMetric(metric)) {
       try {
         const value = metric.getValue(this.data.aggregation, this.data.column);
         return value;
       } catch (error) {
-        $GF.log.error('datapoint for metric is null', error);
+        GFLog.error('Datapoint for metric is null', error);
         return null;
       }
     }
@@ -1047,7 +2553,7 @@ export class Rule {
    * @returns {string}
    * @memberof Rule
    */
-  getFormattedValueForMetric(metric: Metric): string {
+  getFormattedValueForMetric(metric: ObjectMetric): string {
     const formattedValue = this.getValueForMetric(metric);
     return this.getFormattedValue(formattedValue);
   }
@@ -1062,13 +2568,13 @@ export class Rule {
   getFormattedValue(value: any) {
     // Number
     if (this.data.type === 'number') {
-      if (!_.isFinite(value)) {
+      if (!_isFinite(value)) {
         return 'null';
       }
       if (value === null || value === void 0) {
         return '-';
       }
-      let decimals = this.decimalPlaces(value);
+      let decimals = this._decimalPlaces(value);
       decimals = typeof this.data.decimals === 'number' ? Math.min(this.data.decimals, decimals) : decimals;
       return grafana.formatValue(value, this.data.unit, this.data.decimals);
     }
@@ -1078,14 +2584,14 @@ export class Rule {
         value = 'null';
       }
 
-      if (_.isArray(value)) {
+      if (_isArray(value)) {
         value = value.join(', ');
       }
       const mappingType = this.data.mappingType || 0;
       if (mappingType === 1 && this.valueMaps) {
         for (let i = 0; i < this.valueMaps.length; i += 1) {
           const map = this.valueMaps[i];
-          if (map.match(value)) {
+          if (!map.hidden && map.match(value)) {
             return map.getFormattedText(value);
           }
         }
@@ -1095,7 +2601,7 @@ export class Rule {
       if (mappingType === 2 && this.rangeMaps) {
         for (let i = 0; i < this.rangeMaps.length; i += 1) {
           const map = this.rangeMaps[i];
-          if (map.match(value)) {
+          if (!map.hidden && map.match(value)) {
             return map.getFormattedText(value);
           }
         }
@@ -1112,7 +2618,7 @@ export class Rule {
         return '-';
       }
 
-      if (_.isArray(value)) {
+      if (_isArray(value)) {
         value = value[0];
       }
 
@@ -1122,25 +2628,11 @@ export class Rule {
     return value;
   }
 
-  defaultValueFormatter(value: any) {
-    if (value === null || value === void 0 || value === undefined) {
-      return '';
-    }
-
-    if (_.isArray(value)) {
-      value = value.join(', ');
-    }
-
-    if (this.data.sanitize) {
-      return this.$sanitize(value);
-    }
-    return _.escape(value);
-  }
   $sanitize(value: any) {
     throw new Error('Method not implemented.');
   }
 
-  decimalPlaces(num) {
+  _decimalPlaces(num: string) {
     const match = ('' + num).match(/(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/);
     if (!match) {
       return 0;
@@ -1153,795 +2645,68 @@ export class Rule {
         (match[2] ? +match[2] : 0)
     );
   }
-}
 
-export class GFMap {
-  data: gf.TGFMapData;
-  id: string;
-  static methods: any[] = [];
-  constructor(pattern, data: gf.TGFMapData) {
-    this.data = data;
-    this.data.pattern = pattern;
-    this.id = $GF.utils.uniqueID();
-    // this.import(data);
-  }
-
-  /**
-   * Import data from panel
-   *
-   * @param {*} obj
-   * @returns {this}
-   * @memberof GFMap
-   */
-  import(obj: any): this {
-    if (!!obj.pattern) {
-      this.data.pattern = obj.pattern;
-    }
-    if (!!obj.hidden) {
-      this.data.hidden = obj.hidden;
-    }
+  initCycle(): this {
+    this.highestLevel = -1;
+    this.highestFormattedValue = '';
+    this.highestColor = '';
+    this.highestValue = '';
+    this.execTimes = 0;
     return this;
   }
 
-  clear(): this {
-    return this;
-  }
-
-  static getDefaultMethods() {
-    return this.methods;
-  }
-
-  static getDefaultPlaceHolder(value: string): string | undefined {
-    const elt = this.methods.find(x => x.value === value);
-    if (elt !== undefined) {
-      return elt.placeholder;
-    }
-    return undefined;
-  }
-
-  static getDefaultValue(value: string): string | undefined {
-    const elt = this.methods.find(x => x.value === value);
-    if (elt !== undefined) {
-      return elt.default;
-    }
-    return undefined;
-  }
-
   /**
-   * Return if text match pattern
+   * Return boolean if metrics is matched by rule
    *
-   * @param {(string | null)} text
+   * @param {Metric} metric
    * @returns {boolean}
-   * @memberof GFMap
-   */
-  match(text: string | null, regex = true): boolean {
-    if (text === undefined || text === null || text.length === 0) {
-      return false;
-    }
-    return $GF.utils.matchString(text, this.data.pattern, regex);
-  }
-
-  /**
-   * Return uniq ID
-   *
-   * @returns {string}
-   * @memberof GFMap
-   */
-  getId(): string {
-    return this.id;
-  }
-
-  /**
-   * Show/enable
-   *
-   * @returns {this}
-   * @memberof GFMap
-   */
-  show(): this {
-    this.data.hidden = false;
-    return this;
-  }
-
-  /**
-   * Hide/disable
-   *
-   * @returns {this}
-   * @memberof GFMap
-   */
-  hide(): this {
-    this.data.hidden = true;
-    return this;
-  }
-
-  /**
-   * Return if hidden
-   *
-   * @returns {boolean}
-   * @memberof GFMap
-   */
-  isHidden(): boolean {
-    if (this.data.hidden === undefined) {
-      return false;
-    }
-    return this.data.hidden;
-  }
-
-  /**
-   * Toggle Visible/Hide
-   *
-   * @returns {boolean}
-   * @memberof GFMap
-   */
-  toVisible(): boolean {
-    if (this.data.hidden) {
-      return false;
-    }
-    return true;
-  }
-
-  export(): gf.TGFMapData {
-    return {
-      pattern: this.data.pattern,
-      hidden: this.data.hidden,
-    };
-  }
-}
-
-/**
- * ShapeMap class for mapping
- * @class ShapeMap
- * @extends GFMap
- */
-export class ShapeMap extends GFMap {
-  data: gf.TShapeMapData;
-
-  /**
-   * Creates an instance of ShapeMap.
-   * @param {string} pattern
-   * @param {gf.TShapeMapData} data
-   * @memberof ShapeMap
-   */
-  constructor(pattern: string, data: gf.TShapeMapData) {
-    super(pattern, data);
-    this.data = data;
-  }
-
-  /**
-   * Return default data
-   *
-   * @static
-   * @returns {gf.TShapeMapData}
-   * @memberof ShapeMap
-   */
-  static getDefaultData(): gf.TShapeMapData {
-    return {
-      pattern: '',
-      hidden: false,
-      style: 'fillColor',
-      colorOn: 'a',
-    };
-  }
-
-  /**
-   * Return true or false for condition to colorize
-   *
-   * @param {number} level
-   * @returns {boolean}
-   * @memberof ShapeMap
-   * 0.7.0 : Moved to shape
-   */
-  toColorize(level: number): boolean {
-    if (level === -1) {
-      return false;
-    }
-    if (this.data.colorOn === 'n') {
-      return false;
-    }
-    if (this.data.colorOn === 'a') {
-      return true;
-    }
-    if (this.data.colorOn === 'wc' && level >= 1) {
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * Import data
-   *
-   * @param {*} obj
-   * @returns {this}
-   * @memberof ShapeMap
-   */
-  import(obj: any): this {
-    super.import(obj);
-    if (!!obj.style) {
-      this.data.style = obj.style;
-    }
-    if (!!obj.colorOn) {
-      this.data.colorOn = obj.colorOn;
-    }
-    return this;
-  }
-}
-
-/**
- * TextMap class for mapping
- * @class TextMap
- * @extends GFMap
- */
-export class TextMap extends GFMap {
-  data: gf.TTextMapData;
-
-  constructor(pattern: string, data: gf.TTextMapData) {
-    super(pattern, data);
-    this.data = data;
-  }
-
-  /**
-   * Return default data
-   *
-   * @static
-   * @returns {gf.TTextMapData}
-   * @memberof TextMap
-   */
-  static getDefaultData(): gf.TTextMapData {
-    return {
-      pattern: '',
-      hidden: false,
-      textReplace: 'content',
-      textPattern: '/.*/',
-      textOn: 'wmd',
-    };
-  }
-
-  /**
-   * Return true or false for condition to change label
-   *
-   * @param {number} level
-   * @returns {boolean}
-   * @memberof TextMap
-   */
-  toLabelize(level: number): boolean {
-    // if (this.data.textOn === 'wmd' && level > 0) return true;
-    // if (this.data.textOn === 'wmd' && level === -1) return false;
-    if (this.data.textOn === 'wmd') {
-      return true;
-    }
-    if (this.data.textOn === 'n') {
-      return false;
-    }
-    if (this.data.textOn === 'wc' && level >= 1) {
-      return true;
-    }
-    if (this.data.textOn === 'co' && level >= 2) {
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * Import data from current or old version
-   *
-   * @param {*} obj
-   * @returns {this}
-   * @memberof TextMap
-   */
-  import(obj: any): this {
-    super.import(obj);
-    if (!!obj.textReplace) {
-      this.data.textReplace = obj.textReplace;
-    }
-    if (!!obj.textPattern) {
-      this.data.textPattern = obj.textPattern;
-    }
-    if (!!obj.textOn) {
-      this.data.textOn = obj.textOn;
-    }
-
-    return this;
-  }
-
-  /**
-   * Replace text according text options
-   *
-   * @param {string} text
-   * @param {string} FormattedValue
-   * @returns
    * @memberof Rule
    */
-  getReplaceText(text: string, FormattedValue: string): string {
-    if (this.data.textReplace === 'content') {
-      return FormattedValue;
+  matchMetric(metric: ObjectMetric): boolean {
+    if (this.data.metricType === 'serie' && metric.type === 'serie') {
+      return $GF.matchString(metric.getName(), this.data.pattern);
     }
-    if (this.data.textReplace === 'pattern') {
-      const regexVal = $GF.utils.stringToJsRegex(this.data.textPattern);
-      if (text.toString().match(regexVal)) {
-        return text.toString().replace(regexVal, FormattedValue);
-      }
-      return text;
-    }
-    if (this.data.textReplace === 'as') {
-      return `${text} ${FormattedValue}`;
-    }
-    if (this.data.textReplace === 'anl') {
-      return `${text}\n${FormattedValue}`;
-    }
-    return text;
-  }
-}
-
-/**
- * LinkMap class for mapping
- * @class LinkMap
- * @extends GFMap
- */
-export class LinkMap extends GFMap {
-  data: gf.TlinkMapData;
-
-  constructor(pattern: string, data: gf.TlinkMapData) {
-    super(pattern, data);
-    this.data = data;
-  }
-
-  static getDefaultData(): gf.TlinkMapData {
-    return {
-      pattern: '',
-      hidden: false,
-      linkUrl: '',
-      linkParams: false,
-      linkOn: 'a',
-    };
-  }
-
-  /**
-   * Get defined link
-   *
-   * @returns
-   * @memberof Rule
-   */
-  getLink() {
-    if (this.data.linkParams) {
-      return this.data.linkUrl + window.location.search;
-    }
-    return this.data.linkUrl;
-  }
-
-  /**
-   * Import data to Link
-   *
-   * @param {*} obj
-   * @returns {this}
-   * @memberof LinkMap
-   */
-  import(obj: any): this {
-    super.import(obj);
-    if (!!obj.linkUrl) {
-      this.data.linkUrl = obj.linkUrl;
-    }
-    if (!!obj.linkParams) {
-      this.data.linkParams = obj.linkParams;
-    }
-    if (!!obj.linkOn) {
-      this.data.linkOn = obj.linkOn;
-    }
-    return this;
-  }
-
-  /**
-   * Return true or false for condition to add/replace link
-   *
-   * @param {number} level
-   * @returns {boolean}
-   * @memberof LinkMap
-   */
-  toLinkable(level: number): boolean {
-    if (this.data.linkOn === 'a') {
-      return true;
-    }
-    if (this.data.linkOn === 'wc' && level >= 1) {
-      return true;
-    }
-    return false;
-  }
-}
-
-export class EventMap extends GFMap {
-  data: gf.TEventMapData;
-  static methods = $GF.CONSTANTS.EVENTMETHODS;
-  // static shapes: string[] = EventMap.getFormNames();
-  static shapes: string[] = [];
-
-  /**
-   * Creates an instance of EventMap.
-   * @param {string} pattern
-   * @param {gf.TEventMapData} data
-   * @memberof EventMap
-   */
-  constructor(pattern: string, data: gf.TEventMapData) {
-    super(pattern, data);
-    this.data = data;
-    // GFGlobal.loadFile(_GF.CONSTANTS.VAR_STG_SHAPES, _GF.CONSTANTS.CONF_FILE_SHAPES);
-  }
-
-  /**
-   * Return default data
-   *
-   * @static
-   * @returns {gf.TShapeMapData}
-   * @memberof ShapeMap
-   */
-  static getDefaultData(): gf.TEventMapData {
-    return {
-      pattern: '',
-      hidden: false,
-      style: 'shape',
-      eventOn: 0,
-      value: '',
-    };
-  }
-
-  getPlaceHolder(): string {
-    const ph = EventMap.getDefaultPlaceHolder(this.data.style);
-    return ph !== undefined ? ph : '';
-  }
-
-  getTypeahead(): string[] {
-    const self = this;
-    let result = $GF.getFullAvailableVarNames();
-    const elt: gf.TStyleEventElt | undefined = EventMap.methods.find(x => x.value === self.data.style);
-    if (elt !== undefined && elt.typeahead !== undefined) {
-      result = result.concat(elt.typeahead.split('|'));
-      return result;
-    }
-    if (this.data.style === 'shape') {
-      const shapes = EventMap.getFormNames();
-      Array.prototype.push.apply(result, shapes);
-    }
-    return result;
-  }
-
-  getValueByDefault(): string {
-    const vbd = EventMap.getDefaultValue(this.data.style);
-    return vbd !== undefined ? vbd : '';
-  }
-
-  static getFormNames(): string[] {
-    // if (EventMap.shapes === undefined) {
-    //   EventMap.shapes = [];
-    // }
-
-    if (EventMap.shapes.length > 0) {
-      return EventMap.shapes;
-    }
-    // _GF.loadLocalFile(_GF.CONSTANTS.VAR_STG_SHAPES, _GF.CONSTANTS.CONF_FILE_SHAPES);
-    // const shapesText: string = _GF.getVar(_GF.CONSTANTS.VAR_STG_SHAPES);
-    const shapesText = $GF.utils.loadFile(
-      $GF.getVar($GF.CONSTANTS.VAR_STG_CTXROOT) + $GF.CONSTANTS.CONF_FILE_SHAPESTXT
-    );
-    if (shapesText !== undefined) {
-      if (EventMap.shapes.length === 0) {
-        EventMap.shapes = EventMap.shapes.concat(shapesText.split(/\n/));
-        // _GF.unsetVar(_GF.CONSTANTS.VAR_STG_SHAPES);
-        return EventMap.shapes;
-      }
-    }
-    return EventMap.shapes;
-  }
-
-  /**
-   * Return true or false for condition to colorize
-   *
-   * @param {number} level
-   * @returns {boolean}
-   * @memberof ShapeMap
-   * 0.7.0 : Moved to shape
-   */
-  toEventable(level: number): boolean {
-    return this.data.eventOn === -1 || level === this.data.eventOn;
-  }
-
-  /**
-   * Import data
-   *
-   * @param {*} obj
-   * @returns {this}
-   * @memberof ShapeMap
-   */
-  import(obj: any): this {
-    super.import(obj);
-    if (!!obj.style) {
-      this.data.style = obj.style;
-    }
-    if (!!obj.eventOn) {
-      this.data.eventOn = obj.eventOn;
-    }
-    if (!!obj.value) {
-      this.data.value = obj.value;
-    }
-    return this;
-  }
-}
-
-/**
- * TextMap class for Range Value
- * @class RangeMap
- */
-class RangeMap {
-  data: gf.TRangeMapData;
-  constructor(from: string, to: string, text: string, data: gf.TRangeMapData) {
-    this.data = data;
-    this.data.from = from;
-    this.data.to = to;
-    this.data.text = text;
-    this.data.hidden = false;
-    // this.import(data);
-  }
-
-  /**
-   * import data from panel
-   *
-   * @param {*} obj
-   * @returns {this}
-   * @memberof RangeMap
-   */
-  import(obj: any): this {
-    this.data.from = !!obj.from ? obj.from : undefined;
-    this.data.to = !!obj.to ? obj.to : undefined;
-    this.data.text = !!obj.text ? obj.text : undefined;
-    this.data.hidden = !!obj.hidden || obj.hidden === false ? obj.hidden : false;
-    return this;
-  }
-
-  /**
-   * Get default data
-   *
-   * @static
-   * @returns {gf.TRangeMapData}
-   * @memberof RangeMap
-   */
-  static getDefaultData(): gf.TRangeMapData {
-    return {
-      from: undefined,
-      to: undefined,
-      text: undefined,
-      hidden: false,
-    };
-  }
-
-  /**
-   * Match value
-   *
-   * @param {*} value
-   * @returns {boolean}
-   * @memberof RangeMap
-   */
-  match(value: any): boolean {
-    if (
-      (value !== undefined && typeof value === 'string' && value.length > 0) ||
-      (value !== undefined && typeof value === 'number')
-    ) {
-      let v: number = Number(value);
-      if (
-        (this.data.from !== undefined && typeof value === 'string' && this.data.from.length > 0) ||
-        (this.data.from !== undefined && typeof value === 'number')
-      ) {
-        let from = Number(this.data.from);
-        if (v >= from) {
-          if (
-            (this.data.to !== undefined && typeof this.data.to === 'string' && this.data.to.length > 0) ||
-            (this.data.from !== undefined && typeof this.data.to === 'number')
-          ) {
-            let to = Number(this.data.to);
-            return v < to;
-          }
-          return true;
-        }
-        return false;
-      }
-      // from is empty here
-      if (
-        (this.data.to !== undefined && typeof this.data.to === 'string' && this.data.to.length > 0) ||
-        (this.data.to !== undefined && typeof this.data.to === 'number')
-      ) {
-        let to = Number(this.data.to);
-        return v < to;
-      }
-      // from and to is empty
-      return true;
+    if (this.data.metricType === 'table' && metric.type === 'table') {
+      return metric.getName() === this.data.refId;
     }
     return false;
   }
 
-  /**
-   * Return Formatted value
-   *
-   * @param {*} value
-   * @returns {(string | null)}
-   * @memberof RangeMap
-   */
-  getFormattedText(value: any): string | undefined {
-    if (this.match(value)) {
-      return this.data.text;
-    }
-    return value;
-  }
-
-  /**
-   * Show/enable range
-   *
-   * @memberof RangeMap
-   */
-  show() {
-    this.data.hidden = false;
-  }
-
-  /**
-   * Hide/disable range
-   *
-   * @memberof RangeMap
-   */
-  hide() {
-    this.data.hidden = true;
-  }
-
-  /**
-   * Is hidden
-   *
-   * @returns
-   * @memberof RangeMap
-   */
-  isHidden() {
-    return this.data.hidden;
-  }
-
-  /**
-   * is visible
-   *
-   * @returns
-   * @memberof RangeMap
-   */
-  toVisible() {
-    if (this.data.hidden) {
-      return false;
-    }
-    return true;
-  }
-
-  /**
-   * Export current data
-   *
-   * @returns
-   * @memberof RangeMap
-   */
-  export() {
-    return {
-      from: this.data.from,
-      to: this.data.to,
-      text: this.data.text,
-      hidden: this.data.hidden,
-    };
-  }
-}
-
-class ValueMap {
-  data: gf.TValueMapData;
-  constructor(value: string, text: string, data: gf.TValueMapData) {
-    this.data = data;
-    this.data.value = value;
-    this.data.text = text;
-    this.data.hidden = false;
-    this.import(data);
-  }
-
-  /**
-   * Get default data
-   *
-   * @static
-   * @returns
-   * @memberof ValueMap
-   */
-  static getDefaultdata() {
-    return {
-      value: undefined,
-      text: undefined,
-      hidden: false,
-    };
-  }
-
-  /**
-   * import data from panel
-   *
-   * @param {*} obj
-   * @returns {this}
-   * @memberof ValueMap
-   */
-  import(obj: any): this {
-    this.data.value = obj.value || this.data.value || undefined;
-    this.data.text = obj.text || this.data.text || undefined;
-    this.data.hidden = obj.hidden || this.data.hidden || false;
+  clearMetrics(): this {
+    this.metrics.clear();
     return this;
   }
 
-  /**
-   * Match value with datas
-   *
-   * @param {any} value
-   * @returns {boolean}
-   * @memberof ValueMap
-   */
-  match(value: any): boolean {
-    if (value === null || value === undefined) {
-      if (this.data.value === 'null') {
-        return true;
-      }
-      return false;
+  hasMetric(metric: ObjectMetric): boolean {
+    return this.metrics.has(metric.uid);
+  }
+
+  //#############################################################
+  //### EVENTS
+  //#############################################################
+  private _on_metricHandler_metric_deleted(metric: ObjectMetric) {
+    _log('📬', this.constructor.name, '_on_metricHandler_metric_deleted');
+    if (this.metrics.has(metric.uid)) {
+      this.metrics.delete(metric.uid);
+      this.update();
     }
+  }
 
-    if (!_.isString(value) && Number(this.data.value) === Number(value)) {
-      return true;
+  private _on_metricHandler_metric_created(metric: ObjectMetric) {
+    _log('📬', this.constructor.name, '_on_metricHandler_metric_created');
+    if (this.matchMetric(metric)) {
+      this.metrics.set(metric.uid, metric);
+      this.update();
     }
-    return $GF.utils.matchString(value.toString(), this.data.value);
   }
 
-  /**
-   * Get formatted value
-   *
-   * @param {any} value
-   * @returns
-   * @memberof ValueMap
-   */
-  getFormattedText(value: any): string {
-    if (value === null || value === undefined) {
-      if (this.data.value === 'null' || this.data.value === 'undefined') {
-        return !!this.data.text ? this.data.text : '';
-      }
-    }
-    if (this.match(value)) {
-      return !!this.data.text ? this.data.text : '';
-    }
-    return `${value}`;
+  private _on_TH_threshold_changed() {
+    _log('📬', this.constructor.name, '_on_TH_threshold_changed');
+    this.change();
   }
 
-  /**
-   * Show/enable valuemap
-   *
-   * @memberof ValueMap
-   */
-  show() {
-    this.data.hidden = false;
-  }
-
-  /**
-   * Hide/disable valuemap
-   *
-   * @memberof ValueMap
-   */
-  hide() {
-    this.data.hidden = true;
-  }
-
-  /**
-   * Is hidden/disable
-   *
-   * @returns
-   * @memberof ValueMap
-   */
-  isHidden() {
-    return this.data.hidden;
-  }
-
-  /**
-   * export data
-   *
-   * @returns
-   * @memberof ValueMap
-   */
-  export() {
-    return {
-      value: this.data.value,
-      text: this.data.text,
-      hidden: this.data.hidden,
-    };
+  private _on_map_map_changed() {
+    _log('📬', this.constructor.name, '_on_map_map_changed');
+    this.change();
   }
 }

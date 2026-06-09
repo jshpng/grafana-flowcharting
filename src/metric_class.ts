@@ -1,6 +1,13 @@
 import grafana from './grafana_func';
-import _ from 'lodash';
-import { $GF } from 'globals_class';
+import { find as _find, isNumber as _isNumber } from 'lodash';
+import { $GF, GFLog } from 'globals_class';
+import { DateTH } from 'threshold_class';
+import { GFEvents } from 'flowcharting_base';
+
+export type ObjectMetric = SerieMetric | TableMetric;
+
+const metricSignalsArray = ['metric_initialized', 'metric_updated', 'metric_freed'] as const;
+type MetricSignals = typeof metricSignalsArray[number];
 
 /**
  * Metric parent
@@ -9,12 +16,25 @@ import { $GF } from 'globals_class';
  * @class Metric
  */
 export class Metric {
-  type = 'unknow';
-  scopedVars: any;
+  protected readonly $gf: $GF;
+  type: gf.TMetricTypeKeys | 'unknown' = 'unknown';
+  uid: string = $GF.genUid(this.constructor.name);
+  // private _scopedVars: any;
   metrics: any = {};
   name = '';
-  nullPointMode = 'connected';
-  constructor(dataList: any) {}
+  dataList: any;
+  protected _nullPointMode = 'connected';
+  protected _GHValue: string | number | null = null;
+  events: GFEvents<MetricSignals> = GFEvents.create(metricSignalsArray);
+  constructor($gf: $GF, dataList: any) {
+    this.$gf = $gf;
+    this.dataList = dataList;
+  }
+
+  setDataList(dataList: any): this {
+    this.dataList = dataList;
+    return this;
+  }
 
   /**
    * Get name of metric
@@ -24,7 +44,7 @@ export class Metric {
    */
   getName(): string {
     if (this.name === undefined || this.name === null) {
-      $GF.log.error('Metric => getName : Name is null');
+      GFLog.error('Metric => getName : Name is null');
     }
     return this.name;
   }
@@ -41,6 +61,18 @@ export class Metric {
     return null;
   }
 
+  /**
+   * Return if value is a correct date dayjs
+   *
+   * @param {gf.TAggregationKeys} aggregator
+   * @param {string} [column]
+   * @returns {boolean}
+   * @memberof SerieMetric
+   */
+  isValidDate(aggregator: gf.TAggregationKeys, column?: string): boolean {
+    return DateTH.isValidDate(this.getValue(aggregator, column));
+  }
+
   findValue(timestamp: number, column?: string): string | number | null {
     return null;
   }
@@ -52,7 +84,7 @@ export class Metric {
    * @returns {gf.TGraphCoordinate[]}
    * @memberof Metric
    */
-  getData(column?: string, log: boolean = false): number[] | Array<{ x: number | Date; y: number }> {
+  getData(column?: string, log = false): number[] | Array<{ x: number | Date; y: number }> {
     return [];
   }
 
@@ -65,6 +97,42 @@ export class Metric {
   getColumnsName(): string[] {
     return [];
   }
+
+  /**
+   * Reset/clear/destroy metrics
+   *
+   * @memberof MetricHandler
+   */
+  clear() {
+    this.dataList = undefined;
+    this.metrics = {};
+  }
+
+  //
+  // Updates
+  //
+
+  update(timestamp?: number) {
+    if (timestamp !== undefined) {
+      this._GHValue = this.findValue(timestamp);
+    } else {
+      this._GHValue = null;
+    }
+    this.events.emit('metric_updated', this);
+  }
+
+  change() {}
+
+  init() {
+    this.events.emit('metric_initialized', this);
+  }
+
+  async free() {
+    this.clear();
+    await this.events.emit('metric_freed', this);
+    this.events.clear();
+  }
+
 }
 
 /**
@@ -81,25 +149,32 @@ export class Metric {
  * @class Serie
  * @extends {Metric}
  */
-export class Serie extends Metric {
-  constructor(dataList: any) {
-    super(dataList);
+export class SerieMetric extends Metric {
+  constructor($gf: $GF, dataList: any) {
+    super($gf, dataList);
     this.type = 'serie';
-    this.metrics = this.seriesHandler(dataList);
-    this.addCustomStats();
-    this.name = this.metrics.alias;
+    this.init();
   }
 
-  seriesHandler(seriesData) {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'seriesHandler()');
-    const series = grafana.getTimeSeries(seriesData);
-    series.flotpairs = series.getFlotPairs(this.nullPointMode);
-    trc.after();
+  init() {
+    this.metrics = this._seriesHandler();
+    this._addCustomStats();
+    this.name = this.metrics.alias;
+    super.init();
+    // this.events.emit('metric_initialized', this); => super class
+    return this;
+  }
+
+  private _seriesHandler() {
+    let series: any = undefined;
+    if (this.dataList) {
+      series = grafana.getTimeSeries(this.dataList);
+      series.flotpairs = series.getFlotPairs(this._nullPointMode);
+    }
     return series;
   }
 
-  addCustomStats() {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'addCustomStats()');
+  private _addCustomStats() {
     try {
       let lg = this.metrics.flotpairs.length;
       // LAST TIME
@@ -127,9 +202,8 @@ export class Serie extends Metric {
         this.metrics.stats['first_notnull'] = this.metrics.flotpairs[idx][1];
       }
     } catch (error) {
-      $GF.log.error('Unable to add custom stats', error);
+      GFLog.error('Unable to add custom stats', error);
     }
-    trc.after();
   }
 
   /**
@@ -140,18 +214,20 @@ export class Serie extends Metric {
    * @returns {(string | number | null)}
    * @memberof Metric
    */
-  getValue(aggregator: gf.TAggregationKeys): string | number | null {
+  getValue(aggregator: gf.TAggregationKeys, column: string = this.name): string | number | null {
     try {
       let value: string | number | null = null;
-      if ($GF.hasGraphHover()) {
-        const timestamp = $GF.getGraphHover();
-        value = timestamp !== undefined ? this.findValue(timestamp) : null;
-      } else {
-        value = this.metrics.stats[aggregator];
-      }
+      //TODO : fix graphover
+      // if ($GF.hasGraphHover()) {
+      //   const timestamp = $GF.getGraphHover();
+      //   value = timestamp !== undefined ? this.findValue(timestamp) : null;
+      // } else {
+      //   value = this.metrics.stats[aggregator];
+      // }
+      value = this.metrics.stats[aggregator];
       return value;
     } catch (error) {
-      $GF.log.error('datapoint for serie is null', error);
+      GFLog.error('datapoint for serie is null', error);
       return null;
     }
   }
@@ -164,7 +240,6 @@ export class Serie extends Metric {
    * @memberof Serie
    */
   findValue(timestamp: number): string | number | null {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'findValue()');
     let low = 0;
     let high = this.metrics.flotpairs.length - 1;
     let found = !(high > 0);
@@ -192,12 +267,11 @@ export class Serie extends Metric {
         found = true;
       }
     }
-    trc.after();
     return value;
   }
 
-  getData(column: string = '', log: boolean = false): number[] | Array<{ x: number | Date; y: number }> {
-    return this.metrics.flotpairs.map(d => {
+  getData(column = '', log = false): number[] | Array<{ x: number | Date; y: number }> {
+    return this.metrics.flotpairs.map((d: any[]) => {
       if (!!log) {
         return { x: d[0], y: Math.log10(d[1]) };
       }
@@ -207,7 +281,7 @@ export class Serie extends Metric {
 
   getColumnsName(): string[] {
     //TODO: If multi column
-    return ['time', 'value'];
+    return ['Time', this.name];
   }
 }
 
@@ -218,27 +292,32 @@ export class Serie extends Metric {
  * @class Table
  * @extends {Metric}
  */
-export class Table extends Metric {
+export class TableMetric extends Metric {
   tableColumnOptions: any = {};
   tableColumn = '';
   allIsNull = true;
   allIsZero = true;
-  constructor(dataList: any) {
-    super(dataList);
+  constructor($gf: $GF, dataList: any) {
+    super($gf, dataList);
     this.type = 'table';
-    this.name = dataList.refId;
-    this.metrics = this.tableHandler(dataList);
+    this.init();
   }
 
-  tableHandler(tableData: any) {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'tableHandler()');
+  init() {
+    this.metrics = this._tableHandler();
+    this.name = this.dataList?.refId;
+    super.init();
+    return this;
+  }
+
+  private _tableHandler() {
     const table: any = {
       datapoints: [],
       columnNames: {},
       stats: {},
     };
 
-    tableData.columns.forEach((column, columnIndex) => {
+    this.dataList?.columns.forEach((column: { text: { toString: () => string } }, columnIndex: string | number) => {
       table.columnNames[columnIndex] = column.text;
       if (column.text.toString().toLowerCase() === 'time') {
         table.timeIndex = columnIndex;
@@ -247,35 +326,36 @@ export class Table extends Metric {
     });
 
     this.tableColumnOptions = table.columnNames;
-    if (!_.find(tableData.columns, ['text', this.tableColumn])) {
-      this.setTableColumnToSensibleDefault(tableData);
+    if (!_find(this.dataList?.columns, ['text', this.tableColumn])) {
+      this._setTableColumnToSensibleDefault();
     }
 
-    tableData.rows.forEach(row => {
-      const datapoint = {};
-      row.forEach((value, columnIndex) => {
+    this.dataList?.rows.forEach((row: any[]) => {
+      const datapoint: any = {};
+      row.forEach((value: any, columnIndex: string | number) => {
         const key = table.columnNames[columnIndex];
         datapoint[key] = value;
       });
       table.datapoints.push(datapoint);
     });
-    this.metrics.flotpairs = this.getFlotPairs(this.nullPointMode, table);
-    trc.after();
+    this.metrics.flotpairs = this._getFlotPairs(this._nullPointMode, table);
     return table;
   }
 
-  setTableColumnToSensibleDefault(tableData: any) {
-    if (tableData.columns.length === 1) {
-      this.tableColumn = tableData.columns[0].text;
+  private _setTableColumnToSensibleDefault() {
+    if(!this.dataList) {
+      return;
+    }
+    if (this.dataList.columns.length === 1) {
+      this.tableColumn = this.dataList.columns[0].text;
     } else {
-      this.tableColumn = _.find(tableData.columns, col => {
+      this.tableColumn = _find(this.dataList.columns, (col) => {
         return col.type !== 'time';
       }).text;
     }
   }
 
-  getFlotPairs(fillStyle: string, table: any) {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'getFlotPairs()');
+  private _getFlotPairs(fillStyle: string, table: any) {
     const result: any[] = [];
     const ignoreNulls = fillStyle === 'connected';
     const nullAsZero = fillStyle === 'null as zero';
@@ -334,7 +414,7 @@ export class Table extends Metric {
           }
 
           if (currentValue !== null) {
-            if (_.isNumber(currentValue)) {
+            if (_isNumber(currentValue)) {
               table.stats[currName].total += currentValue;
               this.allIsNull = false;
               nonNulls++;
@@ -380,7 +460,7 @@ export class Table extends Metric {
           result.push([currentTime, currentValue]);
         }
       } catch (error) {
-        $GF.log.error('Unable to aggregate data', error);
+        GFLog.error('Unable to aggregate data', error);
       }
 
       if (currentTime) {
@@ -410,7 +490,6 @@ export class Table extends Metric {
 
       table.stats[currName].count = result.length;
     }
-    trc.after();
     return result;
   }
 
@@ -422,18 +501,19 @@ export class Table extends Metric {
    * @returns {(string | number | null)}
    * @memberof Metric
    */
-  getValue(aggregator: gf.TAggregationKeys, column: string): string | number | null {
+  getValue(aggregator: gf.TAggregationKeys, column = 'Value'): string | number | null {
     try {
       let value: string | number | null = null;
-      if ($GF.hasGraphHover()) {
-        const timestamp = $GF.getGraphHover();
-        value = timestamp !== undefined ? this.findValue(timestamp, column) : null;
-      } else {
-        value = this.metrics.stats[column][aggregator];
-      }
+      // if ($GF.hasGraphHover()) {
+      //   const timestamp = $GF.getGraphHover();
+      //   value = timestamp !== undefined ? this.findValue(timestamp, column) : null;
+      // } else {
+      //   value = this.metrics.stats[column][aggregator];
+      // }
+      value = this.metrics.stats[column][aggregator];
       return value;
     } catch (error) {
-      $GF.log.error('datapoint for table is null', error);
+      GFLog.error('datapoint for table is null', error);
       return null;
     }
   }
@@ -446,7 +526,6 @@ export class Table extends Metric {
    * @memberof Serie
    */
   findValue(timestamp: number, column: string): string | number | null {
-    const trc = $GF.trace.before(this.constructor.name + '.' + 'findValue()');
     let low = 0;
     let high = this.metrics.datapoints.length - 1;
     let found = !(high > 0 && this.metrics.datapoints[low][this.metrics.timeColumn] < timestamp);
@@ -474,7 +553,6 @@ export class Table extends Metric {
         found = true;
       }
     }
-    trc.after();
     return value;
   }
 
@@ -517,10 +595,10 @@ export class Table extends Metric {
    */
   getData(column: string): number[] | Array<{ x: number | Date; y: number }> {
     if (this.metrics.timeColumn) {
-      return this.metrics.datapoints.map(d => {
+      return this.metrics.datapoints.map((d: { [x: string]: any }) => {
         return { x: d[this.metrics.timeColumn], y: d[column] };
       });
     }
-    return this.metrics.datapoints.map(d => d[column]);
+    return this.metrics.datapoints.map((d: { [x: string]: any }) => d[column]);
   }
 }
